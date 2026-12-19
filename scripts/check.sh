@@ -13,7 +13,7 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
   }
   download buf https://github.com/bufbuild/buf/releases/download/v1.76.0/buf-Linux-x86_64 \
     a5207dc47826c273d84ce310b803e802c44d5de7d00e999ab3f240905696a0b8
-  download protoc https://repo.maven.apache.org/maven2/com/google/protobuf/protoc/4.37.0/protoc-4.37.0-linux-x86_64.exe \
+  download protoc https://maven-central.storage-download.googleapis.com/maven2/com/google/protobuf/protoc/4.37.0/protoc-4.37.0-linux-x86_64.exe \
     c1a0b2f4ad929f6ab168eb7eb1af9b6be10c9ad634cc37f858ecc4ca3b9eb2f8
 fi
 ./scripts/generate.sh --check

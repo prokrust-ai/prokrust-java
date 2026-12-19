@@ -24,3 +24,5 @@ jobs:
           java-version: '17'
           cache: maven
       - run: ./scripts/check.sh
+        env:
+          MAVEN_ARGS: -ntp --settings .github/maven-ci.xml

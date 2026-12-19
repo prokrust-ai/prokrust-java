@@ -1,0 +1,10 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
+  <!-- Avoid shared-runner rate limits on Maven Central. Only used in PR CI. -->
+  <mirrors>
+    <mirror>
+      <id>central-google</id>
+      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+      <mirrorOf>central</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>
