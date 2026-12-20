@@ -17,6 +17,7 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
     c1a0b2f4ad929f6ab168eb7eb1af9b6be10c9ad634cc37f858ecc4ca3b9eb2f8
 fi
 ./scripts/generate.sh --check
+python3 -B -m unittest scripts.test_distribute
 mvn -B -ntp clean verify
 
 # Compile a plain Java consumer using only the packaged JAR and its runtime dependencies.
