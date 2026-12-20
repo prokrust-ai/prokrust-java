@@ -21,6 +21,8 @@ import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +41,7 @@ public final class ProkrustClient implements AutoCloseable {
     private static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
 
     private final ConnectTransport transport;
+    private final Object reviewOwner = new Object();
     private final String namespace;
     private final Duration timeout;
     private final Duration pollInterval;
@@ -769,5 +772,325 @@ public final class ProkrustClient implements AutoCloseable {
             throw new AssertionError(e); // SHA-256 is mandatory in Java 17.
         }
         return bytes;
+    }
+
+    private void checkVersion(Resource current) {
+        checkIdentity(current);
+        required(current.getResourceVersion(), "resource version");
+    }
+
+    private Resource checkSame(Resource result, Resource current) throws IOException {
+        checkResponse(result, current.getName());
+        if (!result.getUid().equals(current.getUid())) throw new IOException("Resource UID changed");
+        return result;
+    }
+
+    private Resource update(String method, Resource current, Struct replacement) throws IOException, InterruptedException {
+        checkVersion(current);
+        validateSpec(Objects.requireNonNull(replacement, "Complete replacement spec"));
+        var request = UpdateResourceRequest.newBuilder().setNamespace(namespace).setName(current.getName())
+                .setUid(current.getUid()).setResourceVersion(current.getResourceVersion()).setSpec(replacement).build();
+        return checkSame(transport.call(method, request, Resource.getDefaultInstance()), current);
+    }
+
+    /** Replace the complete BallistaCluster spec using the UID and resource version from the current read. */
+    public Resource updateBallistaCluster(Resource current, Struct replacement) throws IOException, InterruptedException {
+        return update(CATALOG + "UpdateBallistaCluster", current, replacement);
+    }
+
+    /** Replace the complete Graph spec using the UID and resource version from the current read. */
+    public Resource updateGraph(Resource current, Struct replacement) throws IOException, InterruptedException {
+        return update(CATALOG + "UpdateGraph", current, replacement);
+    }
+
+    /** Replace the complete PredictionQuery spec using the UID and resource version from the current read. */
+    public Resource updatePredictionQuery(Resource current, Struct replacement) throws IOException, InterruptedException {
+        return update(CATALOG + "UpdatePredictionQuery", current, replacement);
+    }
+
+    /** Replace the complete ProkrustPolicy spec using the UID and resource version from the current read. */
+    public Resource updateProkrustPolicy(Resource current, Struct replacement) throws IOException, InterruptedException {
+        return update(CATALOG + "UpdateProkrustPolicy", current, replacement);
+    }
+
+    /** Replace the complete Table spec using the UID and resource version from the current read. */
+    public Resource updateTable(Resource current, Struct replacement) throws IOException, InterruptedException {
+        return update(CATALOG + "UpdateTable", current, replacement);
+    }
+
+    /** Replace the complete InferenceEndpoint spec using the UID and resource version from the current read. */
+    public Resource updateInferenceEndpoint(Resource current, Struct replacement) throws IOException, InterruptedException {
+        return update(PREDICTION + "UpdateInferenceEndpoint", current, replacement);
+    }
+
+    /** Set a single-line title. An explicit empty string clears the annotation. */
+    public Resource setResourceTitle(String kind, Resource current, String title) throws IOException, InterruptedException {
+        checkVersion(current);
+        switch (required(kind, "kind")) {
+            case "PredictionQuery", "TrainingRun", "TrainingStudy", "Model", "PredictionRun", "InferenceEndpoint",
+                    "Table", "TableSnapshot", "Graph", "GraphSnapshot" -> { }
+            default -> throw new IllegalArgumentException("Unsupported title kind");
+        }
+        if (title == null) throw new IllegalArgumentException("Supply an explicit title");
+        var trimmed = title.strip();
+        if (trimmed.codePointCount(0, trimmed.length()) > 120
+                || trimmed.codePoints().anyMatch(c -> Character.isISOControl(c) || c == 0x2028 || c == 0x2029)) {
+            throw new IllegalArgumentException("Title must be one line of at most 120 characters");
+        }
+        var request = SetResourceTitleRequest.newBuilder().setKind(kind).setNamespace(namespace)
+                .setName(current.getName()).setUid(current.getUid()).setResourceVersion(current.getResourceVersion())
+                .setTitle(title).build();
+        return checkSame(transport.call(CATALOG + "SetResourceTitle", request, Resource.getDefaultInstance()), current);
+    }
+
+    private CancelResourceRequest cancelRequest(Resource current) {
+        checkVersion(current);
+        return CancelResourceRequest.newBuilder().setNamespace(namespace).setName(current.getName())
+                .setUid(current.getUid()).setResourceVersion(current.getResourceVersion()).build();
+    }
+
+    private Resource cancel(String method, Resource current) throws IOException, InterruptedException {
+        return checkSame(transport.call(method, cancelRequest(current), Resource.getDefaultInstance()), current);
+    }
+
+    /** Request cancellation of this exact GraphSnapshot. Read status to follow cleanup. */
+    public Resource cancelGraphSnapshot(Resource current) throws IOException, InterruptedException {
+        return cancel(CATALOG + "CancelGraphSnapshot", current);
+    }
+
+    /** Request cancellation of this exact SnapshotPreparation. Read status to follow cleanup. */
+    public Resource cancelSnapshotPreparation(Resource current) throws IOException, InterruptedException {
+        return cancel(CATALOG + "CancelSnapshotPreparation", current);
+    }
+
+    /** Request cancellation of this exact TableSnapshot. Read status to follow cleanup. */
+    public Resource cancelTableSnapshot(Resource current) throws IOException, InterruptedException {
+        return cancel(CATALOG + "CancelTableSnapshot", current);
+    }
+
+    /** Request cancellation of this exact PredictionRun. Read status to follow cleanup. */
+    public Resource cancelPredictionRun(Resource current) throws IOException, InterruptedException {
+        return cancel(PREDICTION + "CancelPredictionRun", current);
+    }
+
+    /** Request cancellation of this exact TrainingRun. Read status to follow cleanup. */
+    public Resource cancelTrainingRun(Resource current) throws IOException, InterruptedException {
+        return cancel(TRAINING + "CancelTrainingRun", current);
+    }
+
+    /** Request cancellation of this exact TrainingStudy. Read status to follow cleanup. */
+    public Resource cancelTrainingStudy(Resource current) throws IOException, InterruptedException {
+        return cancel(TRAINING + "CancelTrainingStudy", current);
+    }
+
+    /** Check the returned disposition for an already terminal or committing build. */
+    public CancelBuildResponse cancelSnapshotBuild(Resource current) throws IOException, InterruptedException {
+        var result = transport.call(CATALOG + "CancelSnapshotBuild", cancelRequest(current),
+                CancelBuildResponse.getDefaultInstance());
+        checkSame(result.getResource(), current);
+        return result;
+    }
+
+    /** Request or recover one retry build using the same request ID for the same snapshot intent. */
+    public Resource retrySnapshot(String kind, Resource snapshot, String requestId) throws IOException, InterruptedException {
+        return retrySnapshot(kind, snapshot, requestId, null, null);
+    }
+
+    /** Retry a TableSnapshot or GraphSnapshot. Null resources or placement omit the corresponding override. */
+    public Resource retrySnapshot(String kind, Resource snapshot, String requestId, Struct resources,
+            PlacementTemplateReference placement) throws IOException, InterruptedException {
+        checkIdentity(snapshot);
+        if (!"TableSnapshot".equals(kind) && !"GraphSnapshot".equals(kind)) {
+            throw new IllegalArgumentException("Expected TableSnapshot or GraphSnapshot");
+        }
+        if (!required(requestId, "request ID").matches("[a-z0-9-]{8,64}")) {
+            throw new IllegalArgumentException("Use 8 to 64 lowercase letters, digits or hyphens for the request ID");
+        }
+        var request = RetrySnapshotRequest.newBuilder().setNamespace(namespace).setKind(kind)
+                .setName(snapshot.getName()).setUid(snapshot.getUid()).setRequestId(requestId);
+        if (resources != null) {
+            validateSpec(resources);
+            request.setResources(resources);
+        }
+        if (placement != null) {
+            required(placement.getName(), "placement template name");
+            request.setPlacementTemplateRef(placement);
+        }
+        // The returned SnapshotBuild carries its own name and UID.
+        var build = transport.call(CATALOG + "RetrySnapshot", request.build(), Resource.getDefaultInstance());
+        checkResponse(build, build.getName());
+        var intent = build.getSpec().getFieldsOrDefault("request", Value.getDefaultInstance()).getStructValue();
+        var ref = intent.getFieldsOrDefault("snapshotRef", Value.getDefaultInstance()).getStructValue();
+        if (!requestId.equals(text(intent, "requestId")) || !kind.equals(text(ref, "kind"))
+                || !snapshot.getName().equals(text(ref, "name")) || !snapshot.getUid().equals(text(ref, "uid"))) {
+            throw new IOException("Retry build does not match the requested snapshot and request ID");
+        }
+        return build;
+    }
+
+    private static String text(Struct value, String key) {
+        return value.getFieldsOrDefault(key, Value.getDefaultInstance()).getStringValue();
+    }
+
+    /** Submit one preparation command with explicit failed attempts and the observed command sequence plus one. */
+    public Resource retrySnapshotPreparation(Resource current, String commandId, long sequence,
+            List<BuildAttemptReference> failedBuilds, Map<String, Struct> overrides)
+            throws IOException, InterruptedException {
+        checkVersion(current);
+        int length = required(commandId, "command ID").getBytes(StandardCharsets.UTF_8).length;
+        if (length < 8 || length > 64 || sequence < 1 || sequence > MAX_SAFE_INTEGER
+                || failedBuilds.isEmpty() || failedBuilds.size() > 65) {
+            throw new IllegalArgumentException("Invalid preparation command ID, sequence or failed build count");
+        }
+        var seen = new HashSet<String>();
+        for (var attempt : failedBuilds) {
+            required(attempt.getName(), "build name");
+            if (attempt.getOrdinal() == 0 || !seen.add(required(attempt.getUid(), "build UID"))) {
+                throw new IllegalArgumentException("Expected a positive ordinal and a unique UID for each failed build");
+            }
+        }
+        overrides.forEach((step, spec) -> {
+            required(step, "step alias");
+            validateSpec(spec);
+        });
+        var request = RetrySnapshotPreparationRequest.newBuilder().setNamespace(namespace)
+                .setName(current.getName()).setUid(current.getUid()).setResourceVersion(current.getResourceVersion())
+                .setCommandId(commandId).setSequence(sequence).addAllFailedBuildRefs(failedBuilds)
+                .putAllResourceOverrides(overrides).build();
+        return checkSame(transport.call(CATALOG + "RetrySnapshotPreparation", request, Resource.getDefaultInstance()), current);
+    }
+
+    /** Review one resource by name and UID, including kinds with no dedicated read helper. */
+    public DeletionReview reviewDeletion(String kind, String name, String uid) throws IOException, InterruptedException {
+        var request = ReviewDeletionRequest.newBuilder().setNamespace(namespace).setKind(required(kind, "kind"))
+                .setName(required(name, "name")).setUid(required(uid, "UID")).build();
+        var review = transport.call(CATALOG + "ReviewDeletion", request, ReviewDeletionResponse.getDefaultInstance());
+        var current = checkResponse(review.getResource(), name);
+        if (!uid.equals(current.getUid()) || current.getResourceVersion().isBlank()) {
+            throw new IOException("Deletion review returned a different UID or missing version");
+        }
+        return new DeletionReview(reviewOwner, kind, review);
+    }
+
+    /** Review the current version of this UID. Read the returned resource before deciding to delete. */
+    public DeletionReview reviewDeletion(String kind, Resource current) throws IOException, InterruptedException {
+        checkIdentity(current);
+        return reviewDeletion(kind, current.getName(), current.getUid());
+    }
+
+    private DeleteResourceResponse delete(String method, Resource current) throws IOException, InterruptedException {
+        checkVersion(current);
+        var request = DeleteResourceRequest.newBuilder().setNamespace(namespace).setName(current.getName())
+                .setUid(current.getUid()).setResourceVersion(current.getResourceVersion()).build();
+        return delete(method, current, request);
+    }
+
+    private DeleteResourceResponse delete(String method, Resource current, DeleteResourceRequest request)
+            throws IOException, InterruptedException {
+        var result = transport.call(method, request, DeleteResourceResponse.getDefaultInstance());
+        checkSame(result.getResource(), current);
+        if (!result.getDeletionRequested()) throw new IOException("Deletion was not acknowledged");
+        return result;
+    }
+
+    /** Request deletion of one ArtifactStore using both concurrency preconditions. */
+    public DeleteResourceResponse deleteArtifactStore(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteArtifactStore", current);
+    }
+
+    /** The current server blocks cluster deletion pending drain support. */
+    public DeleteResourceResponse deleteBallistaCluster(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteBallistaCluster", current);
+    }
+
+    /** Request deletion of one Graph using both concurrency preconditions. */
+    public DeleteResourceResponse deleteGraph(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteGraph", current);
+    }
+
+    /** Request deletion of one GraphSnapshot using both concurrency preconditions. */
+    public DeleteResourceResponse deleteGraphSnapshot(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteGraphSnapshot", current);
+    }
+
+    /** Ordinary deletion requires a query with no dependants. */
+    public DeleteResourceResponse deletePredictionQuery(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeletePredictionQuery", current);
+    }
+
+    /** Request deletion of one ProkrustPolicy using both concurrency preconditions. */
+    public DeleteResourceResponse deleteProkrustPolicy(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteProkrustPolicy", current);
+    }
+
+    /** Request deletion of one SnapshotBuild using both concurrency preconditions. */
+    public DeleteResourceResponse deleteSnapshotBuild(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteSnapshotBuild", current);
+    }
+
+    /** Request deletion of one SnapshotPreparation using both concurrency preconditions. */
+    public DeleteResourceResponse deleteSnapshotPreparation(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteSnapshotPreparation", current);
+    }
+
+    /** Request deletion of one Table using both concurrency preconditions. */
+    public DeleteResourceResponse deleteTable(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteTable", current);
+    }
+
+    /** Request deletion of one TableSnapshot using both concurrency preconditions. */
+    public DeleteResourceResponse deleteTableSnapshot(Resource current) throws IOException, InterruptedException {
+        return delete(CATALOG + "DeleteTableSnapshot", current);
+    }
+
+    /** Request deletion of one Model using both concurrency preconditions. */
+    public DeleteResourceResponse deleteModel(Resource current) throws IOException, InterruptedException {
+        return delete(TRAINING + "DeleteModel", current);
+    }
+
+    /** Request deletion of one TrainingRun using both concurrency preconditions. */
+    public DeleteResourceResponse deleteTrainingRun(Resource current) throws IOException, InterruptedException {
+        return delete(TRAINING + "DeleteTrainingRun", current);
+    }
+
+    /** Ordinary study deletion preserves child training runs. */
+    public DeleteResourceResponse deleteTrainingStudy(Resource current) throws IOException, InterruptedException {
+        return delete(TRAINING + "DeleteTrainingStudy", current);
+    }
+
+    /** The current server blocks endpoint deletion pending drain support. */
+    public DeleteResourceResponse deleteInferenceEndpoint(Resource current) throws IOException, InterruptedException {
+        return delete(PREDICTION + "DeleteInferenceEndpoint", current);
+    }
+
+    /** Request deletion of one PredictionRun using both concurrency preconditions. */
+    public DeleteResourceResponse deletePredictionRun(Resource current) throws IOException, InterruptedException {
+        return delete(PREDICTION + "DeletePredictionRun", current);
+    }
+
+    /** Delete one provider connection. Its acknowledgement normally contains only deletionRequested. */
+    public DeleteResourceResponse deleteSourceConnection(ConnectionType type, Resource current)
+            throws IOException, InterruptedException {
+        checkVersion(current);
+        var request = DeleteSourceConnectionRequest.newBuilder().setNamespace(namespace).setType(registeredType(type))
+                .setName(current.getName()).setUid(current.getUid()).setResourceVersion(current.getResourceVersion()).build();
+        var result = transport.call(PROVIDERS + "DeleteSourceConnection", request, DeleteResourceResponse.getDefaultInstance());
+        if (result.hasResource()) checkSame(result.getResource(), current);
+        if (!result.getDeletionRequested()) throw new IOException("Connection deletion was not acknowledged");
+        return result;
+    }
+
+    /** Explicitly consent to cancellation and removal of every reviewed query child. */
+    public DeleteResourceResponse deletePredictionQueryCascade(DeletionReview review, String requestId)
+            throws IOException, InterruptedException {
+        return delete(CATALOG + "DeletePredictionQuery", review.resource(),
+                review.cascade(reviewOwner, "PredictionQuery", requestId));
+    }
+
+    /** Explicitly consent to removing the exact reviewed TrainingRun children with their study. */
+    public DeleteResourceResponse deleteTrainingStudyWithChildren(DeletionReview review, String requestId)
+            throws IOException, InterruptedException {
+        return delete(TRAINING + "DeleteTrainingStudy", review.resource(),
+                review.cascade(reviewOwner, "TrainingStudy", requestId));
     }
 }
