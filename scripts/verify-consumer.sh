@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ $# != 1 || ! "$1" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]; then
+  echo "Expected a published tag such as v0.1.0-rc.1 or v0.1.0" >&2
+  exit 2
+fi
 version=${1#v}
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
 origin=https://raw.githubusercontent.com/prokrust-ai/prokrust-java/maven
 relative=ai/prokrust/prokrust-sdk/$version
 work=$(mktemp -d)
@@ -35,7 +38,12 @@ test -s target/classes/Workflow.class
 cd "repo/$relative"
 for ext in pom jar; do
   file="prokrust-sdk-$version.$ext"
-  grep -Fq "$file>prokrust=" _remote.repositories
-  curl -fsS --retry 3 "$origin/$relative/$file.sha256" > digest
-  printf '%s  %s\n' "$(cat digest)" "$file" | shasum -a 256 -c -
+  # Maven Resolver's private cache markers vary across Maven versions.
+  # Compare the resolved bytes with an independent anonymous download.
+  url="$origin/$relative/$file"
+  curl -q -fsS --retry 3 "$url" -o "$work/$file"
+  cmp "$file" "$work/$file"
+  digest=$(curl -q -fsS --retry 3 "$url.sha256")
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256 for $file" >&2; exit 1; }
+  printf '%s  %s\n' "$digest" "$file" | shasum -a 256 -c -
 done
