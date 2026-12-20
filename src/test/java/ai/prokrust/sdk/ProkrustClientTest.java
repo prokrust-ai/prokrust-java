@@ -2,9 +2,12 @@ package ai.prokrust.sdk;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import ai.prokrust.api.v1alpha1.ConnectionType;
 import ai.prokrust.api.v1alpha1.Resource;
+import ai.prokrust.api.v1alpha1.SourceSelector;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.protobuf.ByteString;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
@@ -18,6 +21,7 @@ import java.nio.file.Path;
 import java.security.KeyStore;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -121,7 +125,7 @@ class ProkrustClientTest {
     }
 
     @Test
-    void allFifteenMethodsUseConnectAndFreshCredentials() throws Exception {
+    void trainingPredictionAndCatalogUseConnectAndFreshCredentials() throws Exception {
         var methods = new ArrayList<String>();
         reply("{\"guidance\":\"ok\",\"future\":true}");
         assertEquals("ok", client.getNamespaceSetup().getGuidance());
@@ -195,6 +199,10 @@ class ProkrustClientTest {
         assertEquals(5, requests.get(16).body.get("rowLimit").getAsInt());
         for (int i : List.of(12, 15, 16)) assertEquals("uid", requests.get(i).body.get("uid").getAsString());
 
+        assertConnect(methods);
+    }
+
+    private void assertConnect(List<String> methods) {
         assertEquals(methods.size(), requests.size());
         for (int i = 0; i < methods.size(); i++) {
             var request = requests.get(i);
@@ -206,6 +214,137 @@ class ProkrustClientTest {
             assertNull(request.headers.getFirst("Cookie"));
             assertEquals("analytics", request.body.get("namespace").getAsString());
         }
+    }
+
+    @Test
+    void connectionsPinCurrentIdentityAndPreserveOpaqueBytes() throws Exception {
+        reply("""
+                {"providers":[{"id":"example.org/data","enabled":true,
+                   "connections":[{"type":{"apiVersion":"custom.example.org/v2","kind":"ExampleConnection"}}],
+                   "selectors":[{"schemaVersion":"v7","defaultForNew":true}]}]}
+                """);
+        var provider = client.listConnectorProviders().getProviders(0);
+        var type = provider.getConnections(0).getType();
+        var spec = ByteString.copyFromUtf8("{ \"bucket\":\"café\", \"count\": 12 }");
+        reply(SUCCESS);
+        var connection = client.createSourceConnection(type, "demo", spec);
+        reply(SUCCESS);
+        assertEquals(connection, client.getSourceConnection(type, "demo"));
+        reply("{\"continueToken\":\"k8s+/= ?\"}");
+        var page = client.listSourceConnections(type, 12, "");
+        reply("{\"connections\":[" + SUCCESS + "]}");
+        assertEquals(connection, client.listSourceConnections(type, 12, page.getContinueToken()).getConnections(0));
+
+        var selector = SourceSelector.newBuilder().setSchemaVersion(provider.getSelectors(0).getSchemaVersion())
+                .setConfigJson(ByteString.copyFromUtf8("{ \"namespace\": \"a/b\" }")).build();
+        var token = ByteString.copyFrom(new byte[]{0, (byte) 255, 1});
+        var raw = ByteString.copyFromUtf8("{\"metadata\":{\"estimatedRows\":\"18446744073709551615\"}}");
+        var response = "{\"responseJson\":\"" + base64(raw) + "\"}";
+        reply(response);
+        assertEquals(raw, client.probeSourceConnection(type, connection).getResponseJson());
+        reply(response);
+        assertEquals(raw, client.browseConnectorSources(type, connection, null, 0, ByteString.EMPTY).getResponseJson());
+        reply(response);
+        client.browseConnectorSources(type, connection, selector, 1000, token);
+        reply(response);
+        assertEquals(raw, client.inspectConnectorSource(type, connection, selector).getResponseJson());
+
+        assertConnect(List.of("ProviderCatalogService/ListConnectorProviders",
+                "ProviderCatalogService/CreateSourceConnection", "ProviderCatalogService/GetSourceConnection",
+                "ProviderCatalogService/ListSourceConnections", "ProviderCatalogService/ListSourceConnections",
+                "ProviderCatalogService/ProbeSourceConnection", "ProviderCatalogService/BrowseConnectorSources",
+                "ProviderCatalogService/BrowseConnectorSources", "ProviderCatalogService/InspectConnectorSource"));
+        var expected = JsonParser.parseString("{\"apiVersion\":\"custom.example.org/v2\",\"kind\":\"ExampleConnection\"}");
+        for (int i = 1; i <= 4; i++) assertEquals(expected, requests.get(i).body.get("type"));
+        assertEquals(base64(spec), requests.get(1).body.get("specJson").getAsString());
+        assertEquals("demo", requests.get(2).body.get("name").getAsString());
+        assertEquals(12, requests.get(3).body.get("pageSize").getAsInt());
+        assertEquals("k8s+/= ?", requests.get(4).body.get("continueToken").getAsString());
+        for (int i = 5; i <= 8; i++) {
+            var ref = requests.get(i).body.getAsJsonObject("connection");
+            assertEquals(expected, ref.get("type"));
+            assertEquals("demo", ref.get("name").getAsString());
+            assertEquals("uid", ref.get("uid").getAsString());
+        }
+        assertFalse(requests.get(6).body.has("parent"));
+        assertEquals(1000, requests.get(7).body.get("pageSize").getAsInt());
+        assertEquals(base64(token), requests.get(7).body.get("pageToken").getAsString());
+        var sent = requests.get(8).body.getAsJsonObject("selector");
+        assertEquals(requests.get(7).body.get("parent"), sent);
+        assertEquals("v7", sent.get("schemaVersion").getAsString());
+        assertEquals(base64(selector.getConfigJson()), sent.get("configJson").getAsString());
+    }
+
+    private static String base64(ByteString data) {
+        return Base64.getEncoder().encodeToString(data.toByteArray());
+    }
+
+    @Test
+    void catalogCreatesUseSpecsAndPreviewHasNoPersistedUid() throws Exception {
+        var specs = JsonParser.parseString(Files.readString(Path.of("examples/synthetic.json"))).getAsJsonObject();
+        for (int i = 0; i < 4; i++) reply(SUCCESS);
+        client.createTable("demo", ProkrustClient.parseSpec(specs.get("events").toString()));
+        client.createGraph("demo", ProkrustClient.parseSpec(specs.get("event-graph").toString()));
+        client.getGraph("demo");
+        client.createPredictionQuery("demo", ProkrustClient.parseSpec(specs.get("predict-reading").toString()));
+        var spec = ProkrustClient.parseSpec(specs.get("event-data").toString());
+        reply("{\"namespace\":\"analytics\",\"name\":\"demo\",\"status\":{\"advisory\":true}}");
+        var preview = client.previewSnapshotPreparation("demo", spec);
+        assertTrue(preview.getUid().isEmpty());
+        assertTrue(preview.getStatus().getFieldsOrThrow("advisory").getBoolValue());
+        reply(SUCCESS);
+        assertEquals("uid", client.createSnapshotPreparation("demo", spec).getUid());
+        assertConnect(List.of("CatalogService/CreateTable", "CatalogService/CreateGraph", "CatalogService/GetGraph",
+                "CatalogService/CreatePredictionQuery", "CatalogService/PreviewSnapshotPreparation",
+                "CatalogService/CreateSnapshotPreparation"));
+        for (var request : requests) assertEquals("demo", request.body.get("name").getAsString());
+        assertEquals(specs.get("events"), requests.get(0).body.get("spec"));
+        assertEquals(specs.get("event-graph"), requests.get(1).body.get("spec"));
+        assertFalse(requests.get(2).body.has("spec"));
+        assertEquals(specs.get("predict-reading"), requests.get(3).body.get("spec"));
+        assertEquals(specs.get("event-data"), requests.get(4).body.get("spec"));
+        assertEquals(requests.get(4).body, requests.get(5).body);
+    }
+
+    @Test
+    void rejectBadJsonIdentityAndBoundsBeforeSending() {
+        var type = ConnectionType.newBuilder().setApiVersion("custom.example.org/v2").setKind("Example").build();
+        var invalid = SourceSelector.newBuilder().setSchemaVersion("v1").setConfigJson(ByteString.copyFromUtf8("[]")).build();
+        for (var data : List.of(ByteString.EMPTY, ByteString.copyFrom(new byte[]{-1}), ByteString.copyFromUtf8("null"),
+                ByteString.copyFromUtf8("[]"), ByteString.copyFromUtf8("{'secret':1}"), ByteString.copyFromUtf8("{}{}"))) {
+            assertThrows(IllegalArgumentException.class, () -> client.createSourceConnection(type, "fixture", data));
+        }
+        assertThrows(IllegalArgumentException.class, () -> client.getSourceConnection(ConnectionType.getDefaultInstance(), "x"));
+        assertThrows(IllegalArgumentException.class, () -> client.listSourceConnections(type, 13, ""));
+        assertThrows(IllegalArgumentException.class, () -> client.listSourceConnections(type, 0, "é".repeat(2049)));
+        for (var resource : List.of(RUN.toBuilder().clearUid().build(), RUN.toBuilder().clearName().build(),
+                RUN.toBuilder().setNamespace("other").build(), RUN.toBuilder().setDeletionTimestamp("now").build())) {
+            assertThrows(IllegalArgumentException.class, () -> client.probeSourceConnection(type, resource));
+        }
+        assertThrows(IllegalArgumentException.class, () -> client.browseConnectorSources(type, RUN, null, 1001, ByteString.EMPTY));
+        assertThrows(IllegalArgumentException.class, () -> client.browseConnectorSources(type, RUN, invalid, 1, ByteString.EMPTY));
+        assertThrows(IllegalArgumentException.class, () -> client.inspectConnectorSource(type, RUN, invalid));
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test
+    void rejectMismatchedResourcesAndRepeatedTokens() throws Exception {
+        var type = ConnectionType.newBuilder().setApiVersion("custom.example.org/v2").setKind("Example").build();
+        var spec = ProkrustClient.parseSpec("{}");
+        var preview = "{\"namespace\":\"analytics\",\"name\":\"demo\"}";
+        reply(preview);
+        assertThrows(IOException.class, () -> client.createSnapshotPreparation("demo", spec));
+        reply(preview);
+        assertThrows(IOException.class, () -> client.previewSnapshotPreparation("other", spec));
+        reply(SUCCESS.replace("analytics", "other"));
+        assertThrows(IOException.class, () -> client.getSourceConnection(type, "demo"));
+        reply("{\"connections\":[" + preview + "]}");
+        assertThrows(IOException.class, () -> client.listSourceConnections(type, 0, ""));
+        reply("{\"continueToken\":\"same\"}");
+        assertThrows(IOException.class, () -> client.listSourceConnections(type, 1, "same"));
+        replies.add(new Response(409, "{\"code\":\"already_exists\"}"));
+        assertEquals("already_exists", assertThrows(RpcException.class, () -> client.createGraph("demo", spec)).code());
+        assertEquals(6, requests.size());
     }
 
     @Test

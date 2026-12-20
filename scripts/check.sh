@@ -24,4 +24,4 @@ mvn -B -ntp clean verify
 mvn -B -ntp org.apache.maven.plugins:maven-dependency-plugin:3.9.0:build-classpath \
   -DincludeScope=runtime -Dmdep.outputFile=target/runtime-classpath
 version=$(python3 -B -c 'from scripts.release import coordinates, POM; print(coordinates(POM.read_bytes())[2])')
-javac --release 17 -d target/example -cp "target/prokrust-sdk-$version.jar:$(cat target/runtime-classpath)" examples/Workflow.java
+javac --release 17 -d target/example -cp "target/prokrust-sdk-$version.jar:$(cat target/runtime-classpath)" examples/*.java

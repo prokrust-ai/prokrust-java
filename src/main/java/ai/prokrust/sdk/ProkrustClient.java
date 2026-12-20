@@ -1,12 +1,19 @@
 package ai.prokrust.sdk;
 
 import ai.prokrust.api.v1alpha1.*;
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import com.google.gson.Strictness;
+import com.google.protobuf.ByteString;
 import com.google.protobuf.Struct;
 import com.google.protobuf.Value;
 import com.google.protobuf.util.JsonFormat;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -24,6 +31,8 @@ public final class ProkrustClient implements AutoCloseable {
     private static final String TRAINING = "TrainingService/";
     private static final String PREDICTION = "PredictionService/";
     private static final String CATALOG = "CatalogService/";
+    private static final String PROVIDERS = "ProviderCatalogService/";
+    private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
 
     private final ConnectTransport transport;
@@ -133,9 +142,106 @@ public final class ProkrustClient implements AutoCloseable {
 
     /** Discover installed providers, connection types and selector schemas. */
     public ListConnectorProvidersResponse listConnectorProviders() throws IOException, InterruptedException {
-        return transport.call("ProviderCatalogService/ListConnectorProviders",
+        return transport.call(PROVIDERS + "ListConnectorProviders",
                 ListConnectorProvidersRequest.newBuilder().setNamespace(namespace).build(),
                 ListConnectorProvidersResponse.getDefaultInstance());
+    }
+
+    private static ConnectionType registeredType(ConnectionType type) {
+        required(type.getApiVersion(), "connection API version");
+        required(type.getKind(), "connection kind");
+        return type;
+    }
+
+    // Check the envelope only. Preserve the exact bytes for provider-side schema validation.
+    private static ByteString jsonObject(ByteString bytes, int limit) {
+        if (bytes.size() <= limit && bytes.isValidUtf8()) {
+            try {
+                if (JSON.fromJson(bytes.toStringUtf8(), JsonObject.class) != null) return bytes;
+            } catch (JsonParseException ignored) {
+                // Avoid including user-supplied configuration in the error.
+            }
+        }
+        throw new IllegalArgumentException("Expected a UTF-8 JSON object of at most " + limit + " bytes");
+    }
+
+    /** Create a discovered connection type using raw UTF-8 spec bytes. ProtoJSON handles base64. */
+    public Resource createSourceConnection(ConnectionType type, String name, ByteString specJson)
+            throws IOException, InterruptedException {
+        var request = CreateSourceConnectionRequest.newBuilder().setNamespace(namespace)
+                .setType(registeredType(type)).setName(required(name, "name"))
+                .setSpecJson(jsonObject(specJson, 256 * 1024)).build();
+        return checkResponse(transport.call(PROVIDERS + "CreateSourceConnection", request,
+                Resource.getDefaultInstance()), name);
+    }
+
+    /** Read one connection by its advertised API version, kind and workspace name. */
+    public Resource getSourceConnection(ConnectionType type, String name) throws IOException, InterruptedException {
+        var request = GetSourceConnectionRequest.newBuilder().setNamespace(namespace)
+                .setType(registeredType(type)).setName(required(name, "name")).build();
+        return checkResponse(transport.call(PROVIDERS + "GetSourceConnection", request,
+                Resource.getDefaultInstance()), name);
+    }
+
+    /** Fetch one page of up to 12 connections. Start with an empty continuation and pass it back unchanged. */
+    public ListSourceConnectionsResponse listSourceConnections(ConnectionType type, int pageSize, String continueToken)
+            throws IOException, InterruptedException {
+        if (pageSize < 0 || pageSize > 12 || continueToken.getBytes(StandardCharsets.UTF_8).length > 4096) {
+            throw new IllegalArgumentException("Expected page size 0..12 and at most 4096 continuation bytes");
+        }
+        var request = ListSourceConnectionsRequest.newBuilder().setNamespace(namespace)
+                .setType(registeredType(type)).setPageSize(pageSize).setContinueToken(continueToken).build();
+        var page = transport.call(PROVIDERS + "ListSourceConnections", request,
+                ListSourceConnectionsResponse.getDefaultInstance());
+        for (var item : page.getConnectionsList()) checkResponse(item, item.getName());
+        if (!continueToken.isEmpty() && continueToken.equals(page.getContinueToken())) {
+            throw new IOException("Repeated connection continuation");
+        }
+        return page;
+    }
+
+    private SourceConnectionRef connectionRef(ConnectionType type, Resource connection) {
+        checkIdentity(connection);
+        if (!connection.getDeletionTimestamp().isEmpty()) throw new IllegalArgumentException("Connection is deleting");
+        return SourceConnectionRef.newBuilder().setType(registeredType(type))
+                .setName(connection.getName()).setUid(connection.getUid()).build();
+    }
+
+    private static SourceSelector checkedSelector(SourceSelector selector) {
+        required(selector.getSchemaVersion(), "selector schema version");
+        jsonObject(selector.getConfigJson(), 64 * 1024);
+        return selector;
+    }
+
+    /** Probe a current connection UID. The response contains raw connector ProtoJSON bytes. */
+    public ConnectorDiscoveryResponse probeSourceConnection(ConnectionType type, Resource connection)
+            throws IOException, InterruptedException {
+        var request = ProbeSourceConnectionRequest.newBuilder().setNamespace(namespace)
+                .setConnection(connectionRef(type, connection)).build();
+        return transport.call(PROVIDERS + "ProbeSourceConnection", request,
+                ConnectorDiscoveryResponse.getDefaultInstance());
+    }
+
+    /** Browse one provider page. Use null for the root, 0 for the default size and ByteString.EMPTY to start. */
+    public ConnectorDiscoveryResponse browseConnectorSources(ConnectionType type, Resource connection,
+            SourceSelector parent, int pageSize, ByteString pageToken) throws IOException, InterruptedException {
+        if (pageSize < 0 || pageSize > 1000 || pageToken.size() > 64 * 1024) {
+            throw new IllegalArgumentException("Expected page size 0..1000 and at most 64 KiB of page token bytes");
+        }
+        var request = BrowseConnectorSourcesRequest.newBuilder().setNamespace(namespace)
+                .setConnection(connectionRef(type, connection)).setPageSize(pageSize).setPageToken(pageToken);
+        if (parent != null) request.setParent(checkedSelector(parent));
+        return transport.call(PROVIDERS + "BrowseConnectorSources", request.build(),
+                ConnectorDiscoveryResponse.getDefaultInstance());
+    }
+
+    /** Inspect an advertised selector through the exact connection instance. */
+    public ConnectorDiscoveryResponse inspectConnectorSource(ConnectionType type, Resource connection,
+            SourceSelector selector) throws IOException, InterruptedException {
+        var request = InspectConnectorSourceRequest.newBuilder().setNamespace(namespace)
+                .setConnection(connectionRef(type, connection)).setSelector(checkedSelector(selector)).build();
+        return transport.call(PROVIDERS + "InspectConnectorSource", request,
+                ConnectorDiscoveryResponse.getDefaultInstance());
     }
 
     /** A lazy, single-use sequence of resource pages. A page may be empty and still have a successor. */
@@ -182,10 +288,15 @@ public final class ProkrustClient implements AutoCloseable {
         return new ResourcePages(PREDICTION + "ListPredictionRuns", pageSize);
     }
 
-    private Resource checkResponse(Resource result, String name) throws IOException {
-        if (!namespace.equals(result.getNamespace()) || !name.equals(result.getName()) || result.getUid().isBlank()) {
+    private void checkName(Resource result, String name) throws IOException {
+        if (!namespace.equals(result.getNamespace()) || name.isBlank() || !name.equals(result.getName())) {
             throw new IOException("Unexpected or incomplete resource identity");
         }
+    }
+
+    private Resource checkResponse(Resource result, String name) throws IOException {
+        checkName(result, name);
+        if (result.getUid().isBlank()) throw new IOException("Missing resource UID");
         return result;
     }
 
@@ -197,6 +308,11 @@ public final class ProkrustClient implements AutoCloseable {
 
     public Resource getTable(String name) throws IOException, InterruptedException {
         return get(CATALOG + "GetTable", name, timeout);
+    }
+
+    /** Read a graph in this workspace. */
+    public Resource getGraph(String name) throws IOException, InterruptedException {
+        return get(CATALOG + "GetGraph", name, timeout);
     }
 
     public Resource getPredictionQuery(String name) throws IOException, InterruptedException {
@@ -243,11 +359,42 @@ public final class ProkrustClient implements AutoCloseable {
         }
     }
 
-    private Resource create(String method, String name, Struct spec) throws IOException, InterruptedException {
+    private CreateResourceRequest createRequest(String name, Struct spec) {
         validateSpec(spec);
-        var request = CreateResourceRequest.newBuilder().setNamespace(namespace)
+        return CreateResourceRequest.newBuilder().setNamespace(namespace)
                 .setName(required(name, "name")).setSpec(spec).build();
-        return checkResponse(transport.call(method, request, Resource.getDefaultInstance()), name);
+    }
+
+    private Resource create(String method, String name, Struct spec) throws IOException, InterruptedException {
+        return checkResponse(transport.call(method, createRequest(name, spec), Resource.getDefaultInstance()), name);
+    }
+
+    /** Register a table with a namespaced source, selector and column mapping. */
+    public Resource createTable(String name, Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateTable", name, spec);
+    }
+
+    /** Create a graph from table references and relations. */
+    public Resource createGraph(String name, Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateGraph", name, spec);
+    }
+
+    /** Create a prediction query with a graph reference and PQL. */
+    public Resource createPredictionQuery(String name, Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreatePredictionQuery", name, spec);
+    }
+
+    /** Preview a proposed snapshot preparation. The advisory result has no persisted UID. */
+    public Resource previewSnapshotPreparation(String name, Struct spec) throws IOException, InterruptedException {
+        var preview = transport.call(CATALOG + "PreviewSnapshotPreparation", createRequest(name, spec),
+                Resource.getDefaultInstance());
+        checkName(preview, name);
+        return preview;
+    }
+
+    /** Submit a snapshot preparation for controller resolution. */
+    public Resource createSnapshotPreparation(String name, Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateSnapshotPreparation", name, spec);
     }
 
     /** Submit once. After an ambiguous failure, reconcile by name and identity before making another write. */
@@ -260,10 +407,10 @@ public final class ProkrustClient implements AutoCloseable {
         return create(PREDICTION + "CreatePredictionRun", name, spec);
     }
 
-    private void checkIdentity(Resource run) {
-        if (!namespace.equals(run.getNamespace())) throw new IllegalArgumentException("Wrong namespace");
-        required(run.getName(), "run name");
-        required(run.getUid(), "run UID");
+    private void checkIdentity(Resource resource) {
+        if (!namespace.equals(resource.getNamespace())) throw new IllegalArgumentException("Wrong namespace");
+        required(resource.getName(), "resource name");
+        required(resource.getUid(), "resource UID");
     }
 
     /** Poll until success, terminal failure, replacement or deadline. A timeout never cancels the run. */
