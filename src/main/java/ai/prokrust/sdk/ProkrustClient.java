@@ -29,13 +29,15 @@ import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLContext;
 
 /**
- * Blocking, namespace-scoped Prokrust control client. The client can be shared
- * between threads when the token source is thread-safe. Close it after use.
+ * Blocking Prokrust control client for one workspace. Installation license reads
+ * require explicit selection. Share between threads only with a thread-safe
+ * token source. Close after use.
  */
 public final class ProkrustClient implements AutoCloseable {
     private static final String TRAINING = "TrainingService/";
     private static final String PREDICTION = "PredictionService/";
     private static final String CATALOG = "CatalogService/";
+    private static final String LICENSING = "LicensingService/";
     private static final String PROVIDERS = "ProviderCatalogService/";
     private static final Gson JSON = new GsonBuilder().setStrictness(Strictness.STRICT).create();
     private static final long MAX_SAFE_INTEGER = 9_007_199_254_740_991L;
@@ -272,6 +274,7 @@ public final class ProkrustClient implements AutoCloseable {
                     .setPageSize(size).setPageToken(token).build();
             token = null;
             var page = transport.call(method, request, ListResourcesResponse.getDefaultInstance());
+            for (var resource : page.getResourcesList()) checkResponse(resource, resource.getName());
             var next = page.getNextPageToken();
             if (!next.isEmpty()) {
                 if (!seen.add(next)) throw new IOException("Repeated resource page token");
@@ -458,12 +461,22 @@ public final class ProkrustClient implements AutoCloseable {
 
     /** Fetch the verified report. Its reportJson field retains the original JSON text. */
     public TrainingReportResponse getTrainingRunReport(Resource run) throws IOException, InterruptedException {
-        checkIdentity(run);
+        return trainingReport(TRAINING + "GetTrainingRunReport", run, run.getUid());
+    }
+
+    /** Read the model's verified report, checking its producing TrainingRun UID from the full model spec. */
+    public TrainingReportResponse getModelReport(Resource model) throws IOException, InterruptedException {
+        var producer = model.getSpec().getFieldsOrDefault("trainingRunRef", Value.getDefaultInstance()).getStructValue();
+        return trainingReport(TRAINING + "GetModelReport", model, required(text(producer, "uid"), "producing run UID"));
+    }
+
+    private TrainingReportResponse trainingReport(String method, Resource owner, String producerUid)
+            throws IOException, InterruptedException {
+        checkIdentity(owner);
         var request = GetArtifactRequest.newBuilder().setNamespace(namespace)
-                .setName(run.getName()).setUid(run.getUid()).build();
-        var report = transport.call(TRAINING + "GetTrainingRunReport", request,
-                TrainingReportResponse.getDefaultInstance());
-        if (!run.getUid().equals(report.getTrainingRunUid())) throw new IOException("Wrong training report UID");
+                .setName(owner.getName()).setUid(owner.getUid()).build();
+        var report = transport.call(method, request, TrainingReportResponse.getDefaultInstance());
+        if (!producerUid.equals(report.getTrainingRunUid())) throw new IOException("Wrong training report UID");
         return report;
     }
 
@@ -497,12 +510,23 @@ public final class ProkrustClient implements AutoCloseable {
     /** Use the file index and digest from the same publication. Row offsets use unsigned long bits. */
     public PreviewArtifactResponse previewPredictionRun(Resource run, String manifestDigest, int fileIndex,
             long rowOffset, int rowLimit) throws IOException, InterruptedException {
+        return preview(PREDICTION + "PreviewPredictionRun", run, manifestDigest, fileIndex, rowOffset, rowLimit);
+    }
+
+    /** Preview a pinned file from listTableSnapshotFiles. Row offsets use unsigned long bits. */
+    public PreviewArtifactResponse previewTableSnapshot(Resource snapshot, String manifestDigest, int fileIndex,
+            long rowOffset, int rowLimit) throws IOException, InterruptedException {
+        return preview(CATALOG + "PreviewTableSnapshot", snapshot, manifestDigest, fileIndex, rowOffset, rowLimit);
+    }
+
+    private PreviewArtifactResponse preview(String method, Resource run, String manifestDigest, int fileIndex,
+            long rowOffset, int rowLimit) throws IOException, InterruptedException {
         checkIdentity(run);
         if (rowLimit < 0 || rowLimit > 100) throw new IllegalArgumentException("Row limit must be 0..100");
         var request = PreviewArtifactRequest.newBuilder().setNamespace(namespace).setName(run.getName())
                 .setUid(run.getUid()).setManifestDigest(required(manifestDigest, "manifest digest"))
                 .setFileIndex(fileIndex).setRowOffset(rowOffset).setRowLimit(rowLimit).build();
-        var page = transport.call(PREDICTION + "PreviewPredictionRun", request,
+        var page = transport.call(method, request,
                 PreviewArtifactResponse.getDefaultInstance());
         if (!manifestDigest.equals(page.getManifestDigest()) || !page.hasFile() || page.getFile().getIndex() != fileIndex) {
             throw new IOException("Preview identity changed");
@@ -1092,5 +1116,428 @@ public final class ProkrustClient implements AutoCloseable {
             throws IOException, InterruptedException {
         return delete(TRAINING + "DeleteTrainingStudy", review.resource(),
                 review.cascade(reviewOwner, "TrainingStudy", requestId));
+    }
+
+    /** Create the workspace ArtifactStore named default. */
+    public Resource createArtifactStore(Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateArtifactStore", "default", spec);
+    }
+
+    /** Read the workspace ArtifactStore named default. */
+    public Resource getArtifactStore() throws IOException, InterruptedException {
+        return get(CATALOG + "GetArtifactStore", "default", timeout);
+    }
+
+    /** Create the workspace BallistaCluster named default. */
+    public Resource createBallistaCluster(Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateBallistaCluster", "default", spec);
+    }
+
+    /** Read the workspace BallistaCluster named default. */
+    public Resource getBallistaCluster() throws IOException, InterruptedException {
+        return get(CATALOG + "GetBallistaCluster", "default", timeout);
+    }
+
+    /** Create the workspace ProkrustPolicy named default. */
+    public Resource createProkrustPolicy(Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateProkrustPolicy", "default", spec);
+    }
+
+    /** Read the workspace ProkrustPolicy named default. */
+    public Resource getProkrustPolicy() throws IOException, InterruptedException {
+        return get(CATALOG + "GetProkrustPolicy", "default", timeout);
+    }
+
+    /** Submit one complete GraphSnapshot specification. */
+    public Resource createGraphSnapshot(String name, Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateGraphSnapshot", name, spec);
+    }
+
+    public Resource getGraphSnapshot(String name) throws IOException, InterruptedException {
+        return get(CATALOG + "GetGraphSnapshot", name, timeout);
+    }
+
+    public ResourcePages listGraphSnapshots(int pageSize) {
+        return new ResourcePages(CATALOG + "ListGraphSnapshots", pageSize);
+    }
+
+    /** Submit one complete SnapshotBuild specification. */
+    public Resource createSnapshotBuild(String name, Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateSnapshotBuild", name, spec);
+    }
+
+    public Resource getSnapshotBuild(String name) throws IOException, InterruptedException {
+        return get(CATALOG + "GetSnapshotBuild", name, timeout);
+    }
+
+    public ResourcePages listSnapshotBuilds(int pageSize) {
+        return new ResourcePages(CATALOG + "ListSnapshotBuilds", pageSize);
+    }
+
+    /** Submit one complete TableSnapshot specification. */
+    public Resource createTableSnapshot(String name, Struct spec) throws IOException, InterruptedException {
+        return create(CATALOG + "CreateTableSnapshot", name, spec);
+    }
+
+    public Resource getTableSnapshot(String name) throws IOException, InterruptedException {
+        return get(CATALOG + "GetTableSnapshot", name, timeout);
+    }
+
+    public ResourcePages listTableSnapshots(int pageSize) {
+        return new ResourcePages(CATALOG + "ListTableSnapshots", pageSize);
+    }
+
+    public ResourcePages listGraphs(int pageSize) {
+        return new ResourcePages(CATALOG + "ListGraphs", pageSize);
+    }
+
+    public ResourcePages listPredictionQueries(int pageSize) {
+        return new ResourcePages(CATALOG + "ListPredictionQueries", pageSize);
+    }
+
+    public ResourcePages listSnapshotPreparations(int pageSize) {
+        return new ResourcePages(CATALOG + "ListSnapshotPreparations", pageSize);
+    }
+
+    /** Submit one complete TrainingStudy specification. */
+    public Resource createTrainingStudy(String name, Struct spec) throws IOException, InterruptedException {
+        return create(TRAINING + "CreateTrainingStudy", name, spec);
+    }
+
+    public Resource getTrainingStudy(String name) throws IOException, InterruptedException {
+        return get(TRAINING + "GetTrainingStudy", name, timeout);
+    }
+
+    public ResourcePages listTrainingStudies(int pageSize) {
+        return new ResourcePages(TRAINING + "ListTrainingStudies", pageSize);
+    }
+
+    public Resource getModel(String name) throws IOException, InterruptedException {
+        return get(TRAINING + "GetModel", name, timeout);
+    }
+
+    public ResourcePages listModels(int pageSize) {
+        return new ResourcePages(TRAINING + "ListModels", pageSize);
+    }
+
+    /** Submit one complete InferenceEndpoint specification. */
+    public Resource createInferenceEndpoint(String name, Struct spec) throws IOException, InterruptedException {
+        return create(PREDICTION + "CreateInferenceEndpoint", name, spec);
+    }
+
+    public Resource getInferenceEndpoint(String name) throws IOException, InterruptedException {
+        return get(PREDICTION + "GetInferenceEndpoint", name, timeout);
+    }
+
+    public ResourcePages listInferenceEndpoints(int pageSize) {
+        return new ResourcePages(PREDICTION + "ListInferenceEndpoints", pageSize);
+    }
+
+    private static void pageBounds(int size, int max, String token) {
+        if (size < 0 || size > max || token.getBytes(StandardCharsets.UTF_8).length > 2048) {
+            throw new IllegalArgumentException("Invalid page size or continuation token length");
+        }
+    }
+
+    private static void checkNext(String token, String next) throws IOException {
+        if (!next.isEmpty() && token.equals(next)) throw new IOException("Page token did not advance");
+    }
+
+    /** Select a named parent or orphaned snapshots. Size zero requests counts only. */
+    public ListSnapshotHistoryResponse listSnapshotHistory(String kind, String parentName, boolean orphanedOnly,
+            int pageSize, String pageToken) throws IOException, InterruptedException {
+        pageBounds(pageSize, 100, pageToken);
+        if (!"TableSnapshot".equals(kind) && !"GraphSnapshot".equals(kind)) {
+            throw new IllegalArgumentException("Expected TableSnapshot or GraphSnapshot");
+        }
+        if (orphanedOnly ? !parentName.isEmpty() : parentName.isBlank()) {
+            throw new IllegalArgumentException("Provide a parent name or request orphaned snapshots with an empty name");
+        }
+        var request = ListSnapshotHistoryRequest.newBuilder().setNamespace(namespace).setSnapshotKind(kind)
+                .setParentName(parentName).setOrphanedOnly(orphanedOnly).setPageSize(pageSize).setPageToken(pageToken).build();
+        var page = transport.call(CATALOG + "ListSnapshotHistory", request, ListSnapshotHistoryResponse.getDefaultInstance());
+        for (var item : page.getResourcesList()) checkResponse(item, item.getName());
+        checkNext(pageToken, page.getNextPageToken());
+        return page;
+    }
+
+    /** Read publication statistics, preserving absent counts and the optional unavailable reason. */
+    public GetTableSnapshotProfileResponse getTableSnapshotProfile(Resource snapshot)
+            throws IOException, InterruptedException {
+        checkIdentity(snapshot);
+        var request = GetTableSnapshotProfileRequest.newBuilder().setNamespace(namespace)
+                .setName(snapshot.getName()).setUid(snapshot.getUid()).build();
+        var profile = transport.call(CATALOG + "GetTableSnapshotProfile", request,
+                GetTableSnapshotProfileResponse.getDefaultInstance());
+        if (!activityReference("TableSnapshot", snapshot).equals(profile.getSnapshotRef())) {
+            throw new IOException("Snapshot profile identity changed");
+        }
+        return profile;
+    }
+
+    /** Use the publication manifest digest, or the empty string for owner-bound failed conversion reports. */
+    public ConversionReportResponse getTableSnapshotConversionReport(Resource snapshot, String manifestDigest,
+            int reportIndex) throws IOException, InterruptedException {
+        checkIdentity(snapshot);
+        var request = GetConversionReportRequest.newBuilder().setNamespace(namespace).setName(snapshot.getName())
+                .setUid(snapshot.getUid()).setManifestDigest(manifestDigest).setReportIndex(reportIndex).build();
+        var report = transport.call(CATALOG + "GetTableSnapshotConversionReport", request,
+                ConversionReportResponse.getDefaultInstance());
+        if (!manifestDigest.equals(report.getManifestDigest()) || report.getReportDigest().isBlank()
+                || Integer.compareUnsigned(reportIndex, report.getTotalReports()) >= 0) {
+            throw new IOException("Conversion report identity or index changed");
+        }
+        return report;
+    }
+
+    /** Pin an activity to a current workspace resource. */
+    public ActivityReference activityReference(String kind, Resource current) {
+        checkIdentity(current);
+        return ActivityReference.newBuilder().setNamespace(namespace).setKind(required(kind, "kind"))
+                .setName(current.getName()).setUid(current.getUid()).build();
+    }
+
+    private void checkRef(ActivityReference ref) {
+        if (!namespace.equals(ref.getNamespace())) throw new IllegalArgumentException("Wrong namespace");
+        required(ref.getKind(), "activity kind");
+        required(ref.getName(), "activity name");
+        required(ref.getUid(), "activity UID");
+    }
+
+    private void checkNodes(List<ActivityNode> nodes, ActivityReference root) throws IOException {
+        for (var node : nodes) {
+            // Planned or unavailable steps may not have a backing object yet.
+            if (!node.hasResourceRef()) continue;
+            var ref = node.getResourceRef();
+            if (!namespace.equals(ref.getNamespace()) || ref.getName().isBlank() || ref.getKind().isBlank()
+                    || (ref.getUid().isBlank() && node.getUnavailableReason().isEmpty())) {
+                throw new IOException("Invalid activity reference");
+            }
+            if (root != null && root.getKind().equals(ref.getKind()) && root.getName().equals(ref.getName())
+                    && !root.getUid().equals(ref.getUid())) throw new IOException("Activity UID changed");
+        }
+    }
+
+    /** List activity roots. Use empty filters for all kinds and states. */
+    public ListActivitiesResponse listActivities(List<String> kinds, List<String> states, int pageSize, String pageToken)
+            throws IOException, InterruptedException {
+        pageBounds(pageSize, 200, pageToken);
+        var request = ListActivitiesRequest.newBuilder().setNamespace(namespace).addAllKinds(kinds).addAllStates(states)
+                .setPageSize(pageSize).setPageToken(pageToken).build();
+        var page = transport.call(CATALOG + "ListActivities", request, ListActivitiesResponse.getDefaultInstance());
+        checkNext(pageToken, page.getNextPageToken());
+        checkNodes(page.getRootsList(), null);
+        return page;
+    }
+
+    /** Read one page of a dependency graph. A partial view can include planned and inaccessible steps. */
+    public GetActivityResponse getActivity(ActivityReference root, int pageSize, String pageToken)
+            throws IOException, InterruptedException {
+        checkRef(root);
+        pageBounds(pageSize, 200, pageToken);
+        var request = GetActivityRequest.newBuilder().setRootRef(root).setPageSize(pageSize).setPageToken(pageToken).build();
+        var page = transport.call(CATALOG + "GetActivity", request, GetActivityResponse.getDefaultInstance());
+        checkNext(pageToken, page.getNextPageToken());
+        checkNodes(page.getNodesList(), root);
+        return page;
+    }
+
+    /** Inspect a build or run. Pass null to discover its Workflow and pin the returned reference on later pages. */
+    public GetActivityExecutionResponse getActivityExecution(ActivityReference owner, ActivityReference workflow,
+            int pageSize, String pageToken) throws IOException, InterruptedException {
+        checkRef(owner);
+        pageBounds(pageSize, 200, pageToken);
+        switch (owner.getKind()) {
+            case "TrainingRun", "PredictionRun", "SnapshotBuild" -> { }
+            default -> throw new IllegalArgumentException("Expected a workflow-backed build or run");
+        }
+        var request = GetActivityExecutionRequest.newBuilder().setOwnerRef(owner)
+                .setPageSize(pageSize).setPageToken(pageToken);
+        if (workflow != null) {
+            checkRef(workflow);
+            if (!"Workflow".equals(workflow.getKind())) throw new IllegalArgumentException("Expected Workflow");
+            request.setWorkflowRef(workflow);
+        }
+        var page = transport.call(CATALOG + "GetActivityExecution", request.build(),
+                GetActivityExecutionResponse.getDefaultInstance());
+        checkNext(pageToken, page.getNextPageToken());
+        var observed = page.getWorkflowRef();
+        if (page.hasWorkflowRef()) {
+            if (!namespace.equals(observed.getNamespace()) || !"Workflow".equals(observed.getKind())
+                    || observed.getName().isBlank() || observed.getUid().isBlank()
+                    || (workflow != null && !workflow.equals(observed))) throw new IOException("Workflow identity changed");
+        } else if (page.getUnavailableReason().isBlank() || page.getNodesCount() != 0 || !page.getNextPageToken().isEmpty()) {
+            throw new IOException("Missing workflow identity");
+        }
+        checkNodes(page.getNodesList(), observed);
+        return page;
+    }
+
+    /** Select a TrainingRun or Model. An empty attempt UID is allowed only for an initial summary. */
+    public TrainingDiagnosticScope diagnosticScope(String kind, Resource current, String attemptUid) {
+        checkIdentity(current);
+        var scope = TrainingDiagnosticScope.newBuilder().setResourceKind(kind).setNamespace(namespace)
+                .setName(current.getName()).setUid(current.getUid()).setAttemptUid(attemptUid).build();
+        checkScope(scope, false);
+        return scope;
+    }
+
+    private void checkScope(TrainingDiagnosticScope scope, boolean requireAttempt) {
+        if (!namespace.equals(scope.getNamespace())
+                || !("TrainingRun".equals(scope.getResourceKind()) || "Model".equals(scope.getResourceKind()))) {
+            throw new IllegalArgumentException("Expected a workspace TrainingRun or Model");
+        }
+        required(scope.getName(), "resource name");
+        required(scope.getUid(), "resource UID");
+        if (requireAttempt || !scope.getAttemptUid().isEmpty()) required(scope.getAttemptUid(), "attempt UID");
+    }
+
+    private static boolean matchesSummary(TrainingDiagnosticScope scope, TrainingDiagnosticsSummaryResponse summary) {
+        return scope.getUid().equals(summary.getResourceUid()) && !summary.getTrainingRunUid().isBlank()
+                && (!scope.getResourceKind().equals("TrainingRun") || scope.getUid().equals(summary.getTrainingRunUid()))
+                && (scope.getAttemptUid().isEmpty() || scope.getAttemptUid().equals(summary.getAttemptUid()));
+    }
+
+    /** Read a summary. Omit the attempt UID to let the server select the published or latest attempt. */
+    public TrainingDiagnosticsSummaryResponse getTrainingDiagnosticsSummary(TrainingDiagnosticScope scope)
+            throws IOException, InterruptedException {
+        return getTrainingDiagnosticsSummary(scope, null);
+    }
+
+    /** A conditional read uses both the previous revision and state token for this exact attempt. */
+    public TrainingDiagnosticsSummaryResponse getTrainingDiagnosticsSummary(TrainingDiagnosticScope scope,
+            TrainingDiagnosticsSummaryResponse previous) throws IOException, InterruptedException {
+        checkScope(scope, previous != null);
+        var request = GetTrainingDiagnosticsSummaryRequest.newBuilder().setScope(scope);
+        if (previous != null) {
+            if (!matchesSummary(scope, previous)) throw new IllegalArgumentException("Previous summary identity changed");
+            request.setIfRevision(previous.getRevision()).setIfStateToken(required(previous.getStateToken(), "state token"));
+        }
+        var result = transport.call(TRAINING + "GetTrainingDiagnosticsSummary", request.build(),
+                TrainingDiagnosticsSummaryResponse.getDefaultInstance());
+        if (!matchesSummary(scope, result)
+                || (previous != null && !previous.getTrainingRunUid().equals(result.getTrainingRunUid()))
+                || (result.getNotModified() && (previous == null || previous.getRevision() != result.getRevision()
+                        || !previous.getStateToken().equals(result.getStateToken())))) {
+            throw new IOException("Unexpected diagnostics summary identity or revision");
+        }
+        return result;
+    }
+
+    private static void checkDiagnostics(TrainingDiagnosticScope scope, String uid, String attempt,
+            String cursor, String next, boolean more, boolean resync) throws IOException {
+        if (!scope.getUid().equals(uid) || !scope.getAttemptUid().equals(attempt)) {
+            throw new IOException("Diagnostic resource or attempt changed");
+        }
+        // A cursor may remain unchanged while polling the tail. Resync is returned to the caller verbatim.
+        if (!resync && more && (next.isEmpty() || cursor.equals(next))) {
+            throw new IOException("Diagnostic cursor did not advance");
+        }
+    }
+
+    /** Query 1–8 metric keys. The generated request distinguishes absent bounds from explicit unsigned zero. */
+    public TrainingMetricSeriesResponse getTrainingMetricSeries(GetTrainingMetricSeriesRequest request)
+            throws IOException, InterruptedException {
+        var scope = request.getScope();
+        checkScope(scope, true);
+        switch (request.getAxis()) {
+            case "epoch", "step", "elapsed" -> { }
+            default -> throw new IllegalArgumentException("Expected epoch, step or elapsed axis");
+        }
+        int points = request.getMaxPoints();
+        if (request.getMetricKeysCount() < 1 || request.getMetricKeysCount() > 8
+                || request.getMetricKeysList().stream().anyMatch(k -> k.isBlank() || k.getBytes(StandardCharsets.UTF_8).length > 128)
+                || (request.hasFrom() && request.hasTo() && Long.compareUnsigned(request.getFrom(), request.getTo()) > 0)
+                || (points != 0 && (points < 4 || points > 2000))) {
+            throw new IllegalArgumentException("Invalid metric keys, range or point budget");
+        }
+        var page = transport.call(TRAINING + "GetTrainingMetricSeries", request, TrainingMetricSeriesResponse.getDefaultInstance());
+        checkDiagnostics(scope, page.getResourceUid(), page.getAttemptUid(), request.getCursor(), page.getCursor(),
+                page.getHasMore(), page.getResync());
+        return page;
+    }
+
+    /** Read events for the selected attempt. An empty cursor starts at the latest events. */
+    public TrainingDiagnosticEventsResponse getTrainingDiagnosticEvents(TrainingDiagnosticScope scope, int limit,
+            String cursor) throws IOException, InterruptedException {
+        checkScope(scope, true);
+        if (limit < 0 || limit > 200) throw new IllegalArgumentException("Event limit must be 0..200");
+        var request = GetTrainingDiagnosticEventsRequest.newBuilder().setScope(scope).setLimit(limit).setCursor(cursor).build();
+        var page = transport.call(TRAINING + "GetTrainingDiagnosticEvents", request,
+                TrainingDiagnosticEventsResponse.getDefaultInstance());
+        checkDiagnostics(scope, page.getResourceUid(), page.getAttemptUid(), cursor, page.getCursor(),
+                page.getHasMore(), page.getResync());
+        return page;
+    }
+
+    /** Export one JSON Lines page. Discard partial output on resync or a revision change. */
+    public TrainingDiagnosticsExportResponse exportTrainingDiagnostics(TrainingDiagnosticScope scope, String cursor)
+            throws IOException, InterruptedException {
+        checkScope(scope, true);
+        var request = ExportTrainingDiagnosticsRequest.newBuilder().setScope(scope).setCursor(cursor).build();
+        var page = transport.call(TRAINING + "ExportTrainingDiagnostics", request,
+                TrainingDiagnosticsExportResponse.getDefaultInstance());
+        checkDiagnostics(scope, page.getResourceUid(), page.getAttemptUid(), cursor, page.getCursor(),
+                page.getHasMore(), page.getResync());
+        return page;
+    }
+
+    private String licenseNamespace(LicenseReportScope scope) {
+        return switch (scope) {
+            case LICENSE_REPORT_SCOPE_NAMESPACE -> namespace;
+            case LICENSE_REPORT_SCOPE_INSTALLATION -> "";
+            default -> throw new IllegalArgumentException("Choose namespace or installation scope explicitly");
+        };
+    }
+
+    /** Read the authorized report for an explicit namespace or installation scope. */
+    public GetLicenseStatusResponse getLicenseStatus(LicenseReportScope scope) throws IOException, InterruptedException {
+        String selected = licenseNamespace(scope);
+        var request = GetLicenseStatusRequest.newBuilder().setScope(scope).setNamespace(selected).build();
+        var response = transport.call(LICENSING + "GetLicenseStatus", request, GetLicenseStatusResponse.getDefaultInstance());
+        var status = response.getStatus();
+        if (scope != status.getScope() || !selected.equals(status.getNamespace()) || status.getSnapshotId().isBlank()) {
+            throw new IOException("License status scope or snapshot changed");
+        }
+        return response;
+    }
+
+    /** Pass the snapshot ID from status or the first workload page. Size zero requests the default of 100. */
+    public ListLicenseWorkloadsResponse listLicenseWorkloads(LicenseReportScope scope, int pageSize, String pageToken,
+            String expectedSnapshotId) throws IOException, InterruptedException {
+        String selected = licenseNamespace(scope);
+        pageBounds(pageSize, 500, pageToken);
+        if (expectedSnapshotId.getBytes(StandardCharsets.UTF_8).length > 128) {
+            throw new IllegalArgumentException("License snapshot ID exceeds 128 bytes");
+        }
+        var request = ListLicenseWorkloadsRequest.newBuilder().setScope(scope).setNamespace(selected)
+                .setPageSize(pageSize).setPageToken(pageToken).setExpectedSnapshotId(expectedSnapshotId).build();
+        var page = transport.call(LICENSING + "ListLicenseWorkloads", request, ListLicenseWorkloadsResponse.getDefaultInstance());
+        if (scope != page.getScope() || !selected.equals(page.getNamespace()) || page.getSnapshotId().isBlank()
+                || (!expectedSnapshotId.isEmpty() && !expectedSnapshotId.equals(page.getSnapshotId()))) {
+            throw new IOException("License workload scope or snapshot changed");
+        }
+        for (var workload : page.getWorkloadsList()) {
+            if (workload.getNamespace().isBlank() || (!selected.isEmpty() && !selected.equals(workload.getNamespace()))
+                    || workload.getKind().isBlank() || workload.getName().isBlank() || workload.getUid().isBlank()) {
+                throw new IOException("Invalid license workload identity");
+            }
+        }
+        checkNext(pageToken, page.getNextPageToken());
+        return page;
+    }
+
+    /** Read the installation administrator view. Requires explicit installation scope and separate read permission. */
+    public GetLicenseActivationResponse getLicenseActivation(LicenseReportScope scope)
+            throws IOException, InterruptedException {
+        if (scope != LicenseReportScope.LICENSE_REPORT_SCOPE_INSTALLATION) {
+            throw new IllegalArgumentException("License activation requires explicit installation scope");
+        }
+        var response = transport.call(LICENSING + "GetLicenseActivation", GetLicenseActivationRequest.getDefaultInstance(),
+                GetLicenseActivationResponse.getDefaultInstance());
+        if (response.getUid().isBlank() || response.getResourceVersion().isBlank()) {
+            throw new IOException("Missing license activation identity");
+        }
+        return response;
     }
 }
