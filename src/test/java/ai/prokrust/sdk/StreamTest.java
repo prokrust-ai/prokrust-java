@@ -154,6 +154,11 @@ class StreamTest extends LocalServer {
             assertEquals("uid", watch.next().getResource().getUid());
             assertThrows(IOException.class, watch::next);
         }
+        stream(event("SNAPSHOT"), event("SNAPSHOT"), END);
+        try (var repeated = client.watchTrainingRun(RUN, LIMIT)) {
+            assertEquals("uid", repeated.next().getResource().getUid());
+            assertThrows(IOException.class, repeated::next);
+        }
         stream(event("MODIFIED"), END);
         assertThrows(IOException.class, client.watchTrainingRun(RUN, LIMIT)::next);
         stream(END);

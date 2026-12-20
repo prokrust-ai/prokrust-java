@@ -619,9 +619,12 @@ public final class ProkrustClient implements AutoCloseable {
                         if (initial && pinned.isEmpty()) pinned = observed.getUid();
                         if (!pinned.equals(observed.getUid())) throw new IOException("Resource UID changed");
                         var type = event.getType();
-                        if (deleted || (initial && type != WatchEventType.WATCH_EVENT_TYPE_SNAPSHOT)
-                                || type == WatchEventType.WATCH_EVENT_TYPE_UNSPECIFIED
-                                || type == WatchEventType.UNRECOGNIZED) {
+                        boolean expected = switch (type) {
+                            case WATCH_EVENT_TYPE_SNAPSHOT -> initial;
+                            case WATCH_EVENT_TYPE_MODIFIED, WATCH_EVENT_TYPE_DELETED -> !initial;
+                            default -> false;
+                        };
+                        if (deleted || !expected) {
                             throw new IOException("Unexpected watch event");
                         }
                         initial = false;
