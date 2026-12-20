@@ -1,16 +1,45 @@
 import ai.prokrust.api.v1alpha1.Resource;
 import ai.prokrust.sdk.ProkrustClient;
+import ai.prokrust.sdk.model.*;
+import ai.prokrust.sdk.model.TrainingRunSpec.Model;
 import com.google.protobuf.util.JsonFormat;
 import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 
 /** Creates two runs in a prepared Synthetic workspace and reads five predictions. */
 public final class Workflow {
-    private static final String RESOURCES = """
-        {"requests":{"cpu":"250m","memory":"512Mi","ephemeral-storage":"512Mi"},
-         "limits":{"cpu":"500m","memory":"2Gi","ephemeral-storage":"2Gi"}}
-        """;
+    private static final ResourceRequirements RESOURCES = ResourceRequirements.builder()
+            .requests(Map.of("cpu", "250m", "memory", "512Mi", "ephemeral-storage", "512Mi"))
+            .limits(Map.of("cpu", "500m", "memory", "2Gi", "ephemeral-storage", "2Gi"))
+            .build();
+
+    static TrainingRunSpec trainingSpec() {
+        var input = TrainingRunSpec.GraphSnapshotSource.builder()
+                .kind(TrainingRunSpec.GraphSnapshotSource.Kind.SNAPSHOT_PREPARATION).name("event-data").build();
+        var split = TrainingRunSpec.Split.builder().type(TrainingRunSpec.Split.Type.HASH_RATIO)
+                .train(0.7).validation(0.15).test(0.15).build();
+        var model = Model.builder().family(Model.Family.HETERO_COUNT_TIME_V2)
+                .hiddenDimension(4).layers(1).fanout(List.of(2))
+                .temporalStrategy(Model.TemporalStrategy.LAST).validationMetric(Model.ValidationMetric.MAE)
+                .dropout(0).learningRate(0.01).batchSize(16).maxEpochs(2).earlyStoppingPatience(1).build();
+        return TrainingRunSpec.builder().queryRef(new TrainingRunSpec.QueryRef("predict-reading"))
+                .graphSnapshotSource(input).split(split).model(model).seed("42")
+                .evaluationMode(TrainingRunSpec.EvaluationMode.FULL).cpuWorkers(1).resources(RESOURCES).build();
+    }
+
+    static PredictionRunSpec predictionSpec() {
+        var model = PredictionRunSpec.ModelSource.builder()
+                .kind(PredictionRunSpec.ModelSource.Kind.TRAINING_RUN).name("event-model").build();
+        var input = PredictionRunSpec.GraphSnapshotSource.builder()
+                .kind(PredictionRunSpec.GraphSnapshotSource.Kind.SNAPSHOT_PREPARATION).name("event-data").build();
+        var output = PredictionRunSpec.Output.builder()
+                .format(PredictionRunSpec.Output.Format.PARQUET).partitionCount(1).build();
+        return PredictionRunSpec.builder().modelSource(model).graphSnapshotSource(input)
+                .population(PredictionRunSpec.Population.ALL_ELIGIBLE).output(output).resources(RESOURCES).build();
+    }
 
     private static void ready(Resource resource) {
         var fields = resource.getStatus().getFieldsMap();
@@ -32,30 +61,12 @@ public final class Workflow {
             ready(client.getPredictionQuery("predict-reading"));
             ready(client.getSnapshotPreparation("event-data"));
 
-            var training = client.createTrainingRun("event-model", ProkrustClient.parseSpec("""
-                {
-                  "queryRef":{"name":"predict-reading"},
-                  "graphSnapshotSource":{"kind":"SnapshotPreparation","name":"event-data"},
-                  "split":{"type":"HashRatio","train":0.7,"validation":0.15,"test":0.15},
-                  "model":{"family":"HeteroCountTimeV2","hiddenDimension":4,"layers":1,
-                           "fanout":[2],"temporalStrategy":"Last","validationMetric":"Mae",
-                           "dropout":0,"learningRate":0.01,"batchSize":16,"maxEpochs":2,
-                           "earlyStoppingPatience":1},
-                  "seed":"42","evaluationMode":"Full","cpuWorkers":1,"resources":%s
-                }
-                """.formatted(RESOURCES)));
+            var training = client.createTrainingRun("event-model", trainingSpec());
             System.out.printf("TrainingRun %s %s%n", training.getName(), training.getUid());
             var report = client.getTrainingRunReport(client.waitForTrainingRun(training, limit));
             System.out.println("Training report " + report.getReportDigest());
 
-            var prediction = client.createPredictionRun("event-scores", ProkrustClient.parseSpec("""
-                {
-                  "modelSource":{"kind":"TrainingRun","name":"event-model"},
-                  "graphSnapshotSource":{"kind":"SnapshotPreparation","name":"event-data"},
-                  "population":"AllEligible","output":{"format":"Parquet","partitionCount":1},
-                  "resources":%s
-                }
-                """.formatted(RESOURCES)));
+            var prediction = client.createPredictionRun("event-scores", predictionSpec());
             System.out.printf("PredictionRun %s %s%n", prediction.getName(), prediction.getUid());
             var result = client.waitForPredictionRun(prediction, limit);
             var files = client.listPredictionRunFiles(result, 0, 1);

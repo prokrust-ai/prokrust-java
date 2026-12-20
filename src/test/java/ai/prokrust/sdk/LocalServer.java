@@ -14,6 +14,8 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import com.google.protobuf.util.JsonFormat;
 import java.security.KeyStore;
 import java.time.Duration;
 import java.util.List;
@@ -54,6 +56,21 @@ abstract class LocalServer {
                 {"namespace":"analytics","name":"demo","uid":"%s","generation":"2",
                  "status":{"phase":"%s","observedGeneration":%d}}
                 """.formatted(uid, phase, observed);
+    }
+
+    static JsonObject specimen(String model) throws IOException {
+        var examples = Files.readString(Path.of("src/test/resources/specs.json"));
+        return JsonParser.parseString(examples).getAsJsonObject().getAsJsonObject(model);
+    }
+
+    static Resource projected(String spec) throws IOException {
+        var current = RUN.toBuilder();
+        JsonFormat.parser().merge(spec, current.getSpecBuilder());
+        return current.build();
+    }
+
+    static Resource example(Class<?> model) throws IOException {
+        return projected(specimen(model.getSimpleName()).toString());
     }
 
     @BeforeAll

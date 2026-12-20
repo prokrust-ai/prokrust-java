@@ -9,6 +9,7 @@ schema=$(jq -er '.control.module + ":" + .control.commit' sdk.lock.json)
   exit 1
 }
 
+python3 -B scripts/generate_models.py "$@"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 buf generate "$schema" --template buf.gen.yaml -o "$tmp"

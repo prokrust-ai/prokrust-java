@@ -1,10 +1,9 @@
 package ai.prokrust.sdk;
 
 import ai.prokrust.api.v1alpha1.*;
+import ai.prokrust.sdk.model.*;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParseException;
 import com.google.gson.Strictness;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.Struct;
@@ -161,24 +160,22 @@ public final class ProkrustClient implements AutoCloseable {
         return type;
     }
 
-    // Check the envelope only. Preserve the exact bytes for provider-side schema validation.
-    private static ByteString jsonObject(ByteString bytes, int limit) {
-        if (bytes.size() <= limit && bytes.isValidUtf8()) {
-            try {
-                if (JSON.fromJson(bytes.toStringUtf8(), JsonObject.class) != null) return bytes;
-            } catch (JsonParseException ignored) {
-                // Avoid including user-supplied configuration in the error.
-            }
-        }
-        throw new IllegalArgumentException("Expected a UTF-8 JSON object of at most " + limit + " bytes");
+    private static ByteString connectorBytes(Object model, int limit) {
+        var bytes = ByteString.copyFromUtf8(JSON.toJson(model));
+        if (bytes.size() > limit) throw new IllegalArgumentException("Connector payload exceeds " + limit + " bytes");
+        return bytes;
     }
 
-    /** Create a discovered connection type using raw UTF-8 spec bytes. ProtoJSON handles base64. */
-    public Resource createSourceConnection(ConnectionType type, String name, ByteString specJson)
+    /** Bind the connection specification to a type advertised by the installed provider. */
+    public Resource createSourceConnection(ConnectionType type, String name, ConnectionSpec spec)
             throws IOException, InterruptedException {
+        if (!spec.apiVersion().equals(registeredType(type).getApiVersion())
+                || !spec.connectionKind().equals(type.getKind())) {
+            throw new IllegalArgumentException("Connection spec does not match the discovered type");
+        }
         var request = CreateSourceConnectionRequest.newBuilder().setNamespace(namespace)
-                .setType(registeredType(type)).setName(required(name, "name"))
-                .setSpecJson(jsonObject(specJson, 256 * 1024)).build();
+                .setType(type).setName(required(name, "name"))
+                .setSpecJson(connectorBytes(spec, 256 * 1024)).build();
         return checkResponse(transport.call(PROVIDERS + "CreateSourceConnection", request,
                 Resource.getDefaultInstance()), name);
     }
@@ -215,10 +212,10 @@ public final class ProkrustClient implements AutoCloseable {
                 .setName(connection.getName()).setUid(connection.getUid()).build();
     }
 
-    private static SourceSelector checkedSelector(SourceSelector selector) {
-        required(selector.getSchemaVersion(), "selector schema version");
-        jsonObject(selector.getConfigJson(), 64 * 1024);
-        return selector;
+    private static SourceSelector checkedSelector(ConnectionType type, ConnectorSelector selector) {
+        selector.requireType(type.getApiVersion(), type.getKind());
+        return SourceSelector.newBuilder().setSchemaVersion(selector.schemaVersion())
+                .setConfigJson(connectorBytes(selector.config(), 64 * 1024)).build();
     }
 
     /** Probe a current connection UID. The response contains raw connector ProtoJSON bytes. */
@@ -230,24 +227,24 @@ public final class ProkrustClient implements AutoCloseable {
                 ConnectorDiscoveryResponse.getDefaultInstance());
     }
 
-    /** Browse one provider page. Use null for the root, 0 for the default size and ByteString.EMPTY to start. */
+    /** Browse one provider page. Use null for the root, 0 for the default size and an empty token to start. */
     public ConnectorDiscoveryResponse browseConnectorSources(ConnectionType type, Resource connection,
-            SourceSelector parent, int pageSize, ByteString pageToken) throws IOException, InterruptedException {
-        if (pageSize < 0 || pageSize > 1000 || pageToken.size() > 64 * 1024) {
+            ConnectorSelector parent, int pageSize, byte[] pageToken) throws IOException, InterruptedException {
+        if (pageSize < 0 || pageSize > 1000 || pageToken.length > 64 * 1024) {
             throw new IllegalArgumentException("Expected page size 0..1000 and at most 64 KiB of page token bytes");
         }
         var request = BrowseConnectorSourcesRequest.newBuilder().setNamespace(namespace)
-                .setConnection(connectionRef(type, connection)).setPageSize(pageSize).setPageToken(pageToken);
-        if (parent != null) request.setParent(checkedSelector(parent));
+                .setConnection(connectionRef(type, connection)).setPageSize(pageSize).setPageToken(ByteString.copyFrom(pageToken));
+        if (parent != null) request.setParent(checkedSelector(type, parent));
         return transport.call(PROVIDERS + "BrowseConnectorSources", request.build(),
                 ConnectorDiscoveryResponse.getDefaultInstance());
     }
 
     /** Inspect an advertised selector through the exact connection instance. */
     public ConnectorDiscoveryResponse inspectConnectorSource(ConnectionType type, Resource connection,
-            SourceSelector selector) throws IOException, InterruptedException {
+            ConnectorSelector selector) throws IOException, InterruptedException {
         var request = InspectConnectorSourceRequest.newBuilder().setNamespace(namespace)
-                .setConnection(connectionRef(type, connection)).setSelector(checkedSelector(selector)).build();
+                .setConnection(connectionRef(type, connection)).setSelector(checkedSelector(type, selector)).build();
         return transport.call(PROVIDERS + "InspectConnectorSource", request,
                 ConnectorDiscoveryResponse.getDefaultInstance());
     }
@@ -340,61 +337,39 @@ public final class ProkrustClient implements AutoCloseable {
         return get(PREDICTION + "GetPredictionRun", name, timeout);
     }
 
-    /** Parse a CRD spec JSON object. Preserve string-valued fields such as training seeds. */
-    public static Struct parseSpec(String json) throws IOException {
-        var spec = Struct.newBuilder();
-        JsonFormat.parser().merge(json, spec);
-        var parsed = spec.build();
-        validateSpec(parsed);
-        return parsed;
+    // Keep Struct and provider ProtoJSON bytes at the transport boundary.
+    private static Struct wire(Object model) throws IOException {
+        var result = Struct.newBuilder();
+        JsonFormat.parser().merge(JSON.toJson(Objects.requireNonNull(model, "Complete spec")), result);
+        return result.build();
     }
 
-    private static void validateSpec(Struct spec) {
-        spec.getFieldsMap().values().forEach(ProkrustClient::validateValue);
-    }
-
-    private static void validateValue(Value value) {
-        switch (value.getKindCase()) {
-            case NUMBER_VALUE -> {
-                var number = value.getNumberValue();
-                if (!Double.isFinite(number) || Math.abs(number) > MAX_SAFE_INTEGER) {
-                    throw new IllegalArgumentException("Unsafe number in spec for protobuf Struct");
-                }
-            }
-            case LIST_VALUE -> value.getListValue().getValuesList().forEach(ProkrustClient::validateValue);
-            case STRUCT_VALUE -> validateSpec(value.getStructValue());
-            case KIND_NOT_SET -> throw new IllegalArgumentException("Missing spec value");
-            default -> { }
-        }
-    }
-
-    private CreateResourceRequest createRequest(String name, Struct spec) {
-        validateSpec(spec);
+    private CreateResourceRequest createRequest(String name, ControlSpec spec) throws IOException {
         return CreateResourceRequest.newBuilder().setNamespace(namespace)
-                .setName(required(name, "name")).setSpec(spec).build();
+                .setName(required(name, "name")).setSpec(wire(spec)).build();
     }
 
-    private Resource create(String method, String name, Struct spec) throws IOException, InterruptedException {
+    private Resource create(String method, String name, ControlSpec spec) throws IOException, InterruptedException {
         return checkResponse(transport.call(method, createRequest(name, spec), Resource.getDefaultInstance()), name);
     }
 
     /** Register a table with a namespaced source, selector and column mapping. */
-    public Resource createTable(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createTable(String name, TableSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateTable", name, spec);
     }
 
     /** Create a graph from table references and relations. */
-    public Resource createGraph(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createGraph(String name, GraphSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateGraph", name, spec);
     }
 
     /** Create a prediction query with a graph reference and PQL. */
-    public Resource createPredictionQuery(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createPredictionQuery(String name, PredictionQuerySpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreatePredictionQuery", name, spec);
     }
 
     /** Preview a proposed snapshot preparation. The advisory result has no persisted UID. */
-    public Resource previewSnapshotPreparation(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource previewSnapshotPreparation(String name, SnapshotPreparationSpec spec) throws IOException, InterruptedException {
         var preview = transport.call(CATALOG + "PreviewSnapshotPreparation", createRequest(name, spec),
                 Resource.getDefaultInstance());
         checkName(preview, name);
@@ -402,17 +377,17 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Submit a snapshot preparation for controller resolution. */
-    public Resource createSnapshotPreparation(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createSnapshotPreparation(String name, SnapshotPreparationSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateSnapshotPreparation", name, spec);
     }
 
     /** Submit once. After an ambiguous failure, reconcile by name and identity before making another write. */
-    public Resource createTrainingRun(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createTrainingRun(String name, TrainingRunSpec spec) throws IOException, InterruptedException {
         return create(TRAINING + "CreateTrainingRun", name, spec);
     }
 
     /** Submit one batch prediction run. */
-    public Resource createPredictionRun(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createPredictionRun(String name, PredictionRunSpec spec) throws IOException, InterruptedException {
         return create(PREDICTION + "CreatePredictionRun", name, spec);
     }
 
@@ -809,41 +784,40 @@ public final class ProkrustClient implements AutoCloseable {
         return result;
     }
 
-    private Resource update(String method, Resource current, Struct replacement) throws IOException, InterruptedException {
+    private Resource update(String method, Resource current, ControlSpec replacement) throws IOException, InterruptedException {
         checkVersion(current);
-        validateSpec(Objects.requireNonNull(replacement, "Complete replacement spec"));
         var request = UpdateResourceRequest.newBuilder().setNamespace(namespace).setName(current.getName())
-                .setUid(current.getUid()).setResourceVersion(current.getResourceVersion()).setSpec(replacement).build();
+                .setUid(current.getUid()).setResourceVersion(current.getResourceVersion()).setSpec(wire(replacement)).build();
         return checkSame(transport.call(method, request, Resource.getDefaultInstance()), current);
     }
 
     /** Replace the complete BallistaCluster spec using the UID and resource version from the current read. */
-    public Resource updateBallistaCluster(Resource current, Struct replacement) throws IOException, InterruptedException {
+    public Resource updateBallistaCluster(Resource current, BallistaClusterSpec replacement) throws IOException, InterruptedException {
         return update(CATALOG + "UpdateBallistaCluster", current, replacement);
     }
 
     /** Replace the complete Graph spec using the UID and resource version from the current read. */
-    public Resource updateGraph(Resource current, Struct replacement) throws IOException, InterruptedException {
+    public Resource updateGraph(Resource current, GraphSpec replacement) throws IOException, InterruptedException {
         return update(CATALOG + "UpdateGraph", current, replacement);
     }
 
     /** Replace the complete PredictionQuery spec using the UID and resource version from the current read. */
-    public Resource updatePredictionQuery(Resource current, Struct replacement) throws IOException, InterruptedException {
+    public Resource updatePredictionQuery(Resource current, PredictionQuerySpec replacement) throws IOException, InterruptedException {
         return update(CATALOG + "UpdatePredictionQuery", current, replacement);
     }
 
     /** Replace the complete ProkrustPolicy spec using the UID and resource version from the current read. */
-    public Resource updateProkrustPolicy(Resource current, Struct replacement) throws IOException, InterruptedException {
+    public Resource updateProkrustPolicy(Resource current, ProkrustPolicySpec replacement) throws IOException, InterruptedException {
         return update(CATALOG + "UpdateProkrustPolicy", current, replacement);
     }
 
     /** Replace the complete Table spec using the UID and resource version from the current read. */
-    public Resource updateTable(Resource current, Struct replacement) throws IOException, InterruptedException {
+    public Resource updateTable(Resource current, TableSpec replacement) throws IOException, InterruptedException {
         return update(CATALOG + "UpdateTable", current, replacement);
     }
 
     /** Replace the complete InferenceEndpoint spec using the UID and resource version from the current read. */
-    public Resource updateInferenceEndpoint(Resource current, Struct replacement) throws IOException, InterruptedException {
+    public Resource updateInferenceEndpoint(Resource current, InferenceEndpointSpec replacement) throws IOException, InterruptedException {
         return update(PREDICTION + "UpdateInferenceEndpoint", current, replacement);
     }
 
@@ -921,7 +895,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Retry a TableSnapshot or GraphSnapshot. Null resources or placement omit the corresponding override. */
-    public Resource retrySnapshot(String kind, Resource snapshot, String requestId, Struct resources,
+    public Resource retrySnapshot(String kind, Resource snapshot, String requestId, RetryResources resources,
             PlacementTemplateReference placement) throws IOException, InterruptedException {
         checkIdentity(snapshot);
         if (!"TableSnapshot".equals(kind) && !"GraphSnapshot".equals(kind)) {
@@ -933,8 +907,7 @@ public final class ProkrustClient implements AutoCloseable {
         var request = RetrySnapshotRequest.newBuilder().setNamespace(namespace).setKind(kind)
                 .setName(snapshot.getName()).setUid(snapshot.getUid()).setRequestId(requestId);
         if (resources != null) {
-            validateSpec(resources);
-            request.setResources(resources);
+            request.setResources(wire(resources));
         }
         if (placement != null) {
             required(placement.getName(), "placement template name");
@@ -958,7 +931,7 @@ public final class ProkrustClient implements AutoCloseable {
 
     /** Submit one preparation command with explicit failed attempts and the observed command sequence plus one. */
     public Resource retrySnapshotPreparation(Resource current, String commandId, long sequence,
-            List<BuildAttemptReference> failedBuilds, Map<String, Struct> overrides)
+            List<BuildAttemptReference> failedBuilds, Map<String, RetryResources> overrides)
             throws IOException, InterruptedException {
         checkVersion(current);
         int length = required(commandId, "command ID").getBytes(StandardCharsets.UTF_8).length;
@@ -973,15 +946,13 @@ public final class ProkrustClient implements AutoCloseable {
                 throw new IllegalArgumentException("Expected a positive ordinal and a unique UID for each failed build");
             }
         }
-        overrides.forEach((step, spec) -> {
-            required(step, "step alias");
-            validateSpec(spec);
-        });
         var request = RetrySnapshotPreparationRequest.newBuilder().setNamespace(namespace)
                 .setName(current.getName()).setUid(current.getUid()).setResourceVersion(current.getResourceVersion())
-                .setCommandId(commandId).setSequence(sequence).addAllFailedBuildRefs(failedBuilds)
-                .putAllResourceOverrides(overrides).build();
-        return checkSame(transport.call(CATALOG + "RetrySnapshotPreparation", request, Resource.getDefaultInstance()), current);
+                .setCommandId(commandId).setSequence(sequence).addAllFailedBuildRefs(failedBuilds);
+        for (var entry : overrides.entrySet()) {
+            request.putResourceOverrides(required(entry.getKey(), "step alias"), wire(entry.getValue()));
+        }
+        return checkSame(transport.call(CATALOG + "RetrySnapshotPreparation", request.build(), Resource.getDefaultInstance()), current);
     }
 
     /** Review one resource by name and UID, including kinds with no dedicated read helper. */
@@ -1119,7 +1090,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Create the workspace ArtifactStore named default. */
-    public Resource createArtifactStore(Struct spec) throws IOException, InterruptedException {
+    public Resource createArtifactStore(ArtifactStoreSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateArtifactStore", "default", spec);
     }
 
@@ -1129,7 +1100,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Create the workspace BallistaCluster named default. */
-    public Resource createBallistaCluster(Struct spec) throws IOException, InterruptedException {
+    public Resource createBallistaCluster(BallistaClusterSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateBallistaCluster", "default", spec);
     }
 
@@ -1139,7 +1110,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Create the workspace ProkrustPolicy named default. */
-    public Resource createProkrustPolicy(Struct spec) throws IOException, InterruptedException {
+    public Resource createProkrustPolicy(ProkrustPolicySpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateProkrustPolicy", "default", spec);
     }
 
@@ -1149,7 +1120,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Submit one complete GraphSnapshot specification. */
-    public Resource createGraphSnapshot(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createGraphSnapshot(String name, GraphSnapshotSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateGraphSnapshot", name, spec);
     }
 
@@ -1162,7 +1133,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Submit one complete SnapshotBuild specification. */
-    public Resource createSnapshotBuild(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createSnapshotBuild(String name, SnapshotBuildSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateSnapshotBuild", name, spec);
     }
 
@@ -1175,7 +1146,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Submit one complete TableSnapshot specification. */
-    public Resource createTableSnapshot(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createTableSnapshot(String name, TableSnapshotSpec spec) throws IOException, InterruptedException {
         return create(CATALOG + "CreateTableSnapshot", name, spec);
     }
 
@@ -1200,7 +1171,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Submit one complete TrainingStudy specification. */
-    public Resource createTrainingStudy(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createTrainingStudy(String name, TrainingStudySpec spec) throws IOException, InterruptedException {
         return create(TRAINING + "CreateTrainingStudy", name, spec);
     }
 
@@ -1221,7 +1192,7 @@ public final class ProkrustClient implements AutoCloseable {
     }
 
     /** Submit one complete InferenceEndpoint specification. */
-    public Resource createInferenceEndpoint(String name, Struct spec) throws IOException, InterruptedException {
+    public Resource createInferenceEndpoint(String name, InferenceEndpointSpec spec) throws IOException, InterruptedException {
         return create(PREDICTION + "CreateInferenceEndpoint", name, spec);
     }
 

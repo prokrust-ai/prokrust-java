@@ -84,7 +84,7 @@
         <artifactId>maven-javadoc-plugin</artifactId>
         <version>3.12.0</version>
         <configuration>
-          <sourceFileIncludes><sourceFileInclude>ai/prokrust/sdk/*.java</sourceFileInclude></sourceFileIncludes>
+          <sourceFileIncludes><sourceFileInclude>ai/prokrust/sdk/**/*.java</sourceFileInclude></sourceFileIncludes>
           <doclint>all,-missing</doclint>
           <detectJavaApiLink>false</detectJavaApiLink>
           <notimestamp>true</notimestamp>
