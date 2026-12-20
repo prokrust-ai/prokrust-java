@@ -202,8 +202,8 @@ namespace, name, UID and opaque `resourceVersion`. After an `aborted` conflict,
 read the current object again and reassess the change. The SDK sends a write
 once. If the outcome is uncertain, reconcile by identity before another write.
 
-For kinds without a dedicated Get helper, supply a current projection from
-Kubernetes. Copy each field from the same read.
+Use the matching getter, for example `client.getTrainingStudy(name)`.
+If supplying a Kubernetes projection, copy each field from the same read.
 
 ```java
 var current = Resource.newBuilder().setNamespace(namespace).setName(name)
@@ -268,6 +268,73 @@ child removal allows up to 16 TrainingRuns. Persist a unique 8–64 character
 ID for this intent. Reuse it with the same review if interrupted. Review
 any changed inventory again before approving another intent.
 
+## Inspect training diagnostics
+
+Build `main` with [the development checks](#development) to use these calls.
+[ReadDiagnostics.java](examples/ReadDiagnostics.java) reads one TrainingRun,
+selects its current attempt and counts up to 20 recent events. The example
+needs run and diagnostic read access. It makes no changes.
+
+```sh
+CP="target/example:target/prokrust-sdk-0.1.0.jar:$(cat target/runtime-classpath)"
+java -cp "$CP" ReadDiagnostics event-model
+```
+
+Use `diagnosticScope("TrainingRun", run, "")` or `diagnosticScope("Model", model, "")`
+for the initial summary. If an attempt is available, copy `getAttemptUid()`
+into the scope for detail reads. To poll, pass the pinned scope and previous
+summary to `getTrainingDiagnosticsSummary`. It sends both revision and state
+token. Keep cached descriptors and provenance on `getNotModified()`.
+
+- **Metrics** use `getTrainingMetricSeries` with a generated
+  `GetTrainingMetricSeriesRequest`. Set the pinned scope, 1–8 descriptor
+  keys and one axis (`step`, `epoch` or `elapsed` in milliseconds).
+  Inclusive `from` and `to` bounds are optional. An explicit zero is preserved.
+- **Events** use `getTrainingDiagnosticEvents(scope, 20, "")` to start at the
+  latest events. Retain the returned cursor for later polls.
+- **Export** starts with `exportTrainingDiagnostics(scope, "")`. Collect
+  `getJsonl()` pages while `getHasMore()` is true. Discard partial output
+  if the revision changes.
+
+Keep cursors separate for each caller, operation, attempt and query. Pass
+them back unchanged, including when catching up across pages. If
+`getResync()` is true, discard partial results and restart from a fresh
+summary and empty cursor. The SDK returns each page without replay.
+
+## Inspect activities and snapshot history
+
+Use `listActivities(List.of(), List.of(), 50, "")` for unfiltered roots.
+Pass a root's `getResourceRef()` to `getActivity`. Planned or inaccessible
+steps can lack an identity. For a TrainingRun, PredictionRun or SnapshotBuild,
+pass `client.activityReference(kind, resource)` and a null workflow to
+`getActivityExecution`. Check `getUnavailableReason()` before using the
+result. Pin its Workflow reference on subsequent pages. Activity calls
+return up to 200 entries per page.
+
+For counts, call `listSnapshotHistory("TableSnapshot", "events", false, 0, "")`.
+Use size 1–100 for rows, `"GraphSnapshot"` for graph history or an empty
+parent name and `true` for orphans. For activity and history pages, keep
+the filters unchanged and pass `getNextPageToken()` until it is empty.
+
+Use `getTableSnapshotProfile` for publication statistics. Check
+`hasRowCount()` before interpreting zero. Pass the manifest digest and
+file index from `listTableSnapshotFiles` to `previewTableSnapshot`.
+`getTableSnapshotConversionReport` takes the manifest digest and a
+zero-based report index. Use an empty digest for a failed conversion.
+
+## Read license reports
+
+Select `LicenseReportScope.LICENSE_REPORT_SCOPE_NAMESPACE` for workspace usage.
+Pass this scope to `getLicenseStatus`, then pass the same scope and
+`getStatus().getSnapshotId()` to `listLicenseWorkloads(scope, 100, "", snapshotId)`.
+Use the next page token with the same snapshot until the token is empty.
+On `aborted`, discard the partial list and read the current status again.
+
+Only explicitly selecting `LICENSE_REPORT_SCOPE_INSTALLATION` reads
+installation-wide data. These calls omit the workspace namespace and
+require additional read permissions. `getLicenseActivation` requires that
+scope and reads the administrator view. Keep its DNS challenge private.
+
 ## Client behavior
 
 - **Connections.** Use `listConnectorProviders` to choose an enabled provider,
@@ -281,14 +348,22 @@ any changed inventory again before approving another intent.
   an empty string. Pass back `getContinueToken()` until empty. Browse starts
   with a null parent, page size 0 or 1–1000 and `ByteString.EMPTY`. Decode
   the connector page’s base64 `nextPageToken` to bytes for the next call.
-  `listTables`, `listTrainingRuns` and `listPredictionRuns` return lazy page
-  cursors. Request 0 for the default page size or 1–500 explicitly. Restart
+  Resource lists for tables, graphs, prediction queries, snapshot preparations,
+  table and graph snapshots, snapshot builds, training studies, models, runs
+  and inference endpoints return lazy page cursors. Request 0 for the
+  default page size or 1–500 explicitly. Restart
   the list if the server returns `out_of_range` for an expired token.
 - **Catalog.** Use `getNamespaceSetup`, `getTable`, `getGraph`,
   `getPredictionQuery` and `getSnapshotPreparation` to inspect inputs.
   Pass complete spec objects to `createTable`, `createGraph`,
   `createPredictionQuery`, `previewSnapshotPreparation` and
   `createSnapshotPreparation`.
+- **Setup and workloads.** Create and read ArtifactStore, BallistaCluster
+  and ProkrustPolicy by their fixed name `default`. For example, use
+  `createArtifactStore(spec)` and `getArtifactStore()`. Named methods such
+  as `createTableSnapshot(name, spec)`, `createGraphSnapshot`,
+  `createSnapshotBuild`, `createTrainingStudy` and `createInferenceEndpoint`
+  take a complete spec. Endpoint management does not send online predictions.
 - **Runs.** Pass the CRD's `spec` object to `createTrainingRun` or
   `createPredictionRun` as a protobuf `Struct`. `ProkrustClient.parseSpec`
   reads a JSON object. Keep seed strings quoted. Struct numbers must be
@@ -302,7 +377,9 @@ any changed inventory again before approving another intent.
   `HttpTimeoutException`. Interrupting the thread stops the local wait.
   Neither sends a cancellation request. The default poll interval is two
   seconds and each RPC has a 30-second deadline.
-- **Results.** `getTrainingRunReport` verifies the training UID. Read
+- **Results.** `getTrainingRunReport` verifies the training UID.
+  `getModelReport(client.getModel(name))` verifies the producing run UID
+  in the model's `spec.trainingRunRef`. Read
   `getReportJson()` to access the original JSON text. Pass the digest and
   file index from `listPredictionRunFiles` to `previewPredictionRun`.
   Start both offsets at zero and use `getNextOffset()` for files or
@@ -313,12 +390,12 @@ any changed inventory again before approving another intent.
   and `httpStatus()`. Check the token and its audience on `unauthenticated`
   and the KSA's workspace permissions on `permission_denied`.
 
-This checkout supports 66 unary calls and 14 server streams. It includes generated protobuf messages
+This checkout supports 121 control RPCs, comprising 107 unary calls and
+14 server streams. It includes generated protobuf messages
 from [control-proto v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0)
-under `ai.prokrust.api.v1alpha1`. The client has no table profiling or
-online inference methods. For connectors use
-provider discovery. The 16 legacy connection methods, `InspectSource` and
-`PreviewTable` are compatibility stubs on the server.
+under `ai.prokrust.api.v1alpha1`. For connectors use provider discovery.
+The client excludes 18 server compatibility stubs comprising the 16 legacy
+connection methods, `InspectSource` and `PreviewTable`.
 
 ## Development
 
