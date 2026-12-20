@@ -148,6 +148,52 @@ total rows and `entity_key` and `prediction` columns. Scores and row order
 can vary. The example leaves both runs and their outputs in the workspace.
 Keep the printed names and UIDs for cleanup.
 
+## Watch a run and save a verified file
+
+Build `main` with [the development checks](#development) for these methods.
+[WatchPrediction.java](examples/WatchPrediction.java) observes an existing
+prediction run by UID until success and saves its first published file to
+a new local path. Use a KSA with run and artifact read permissions.
+Add `--logs` only if you have log access and want to print a ten-line tail
+from the first available target.
+
+```sh
+CP="target/example:target/prokrust-sdk-0.1.0.jar:$(cat target/runtime-classpath)"
+java -cp "$CP" WatchPrediction event-scores scores.parquet
+```
+
+Use a single reader and try-with-resources. `RpcStream.next()` pulls one
+message at a time and returns `null` after a successful
+[Connect end frame](https://connectrpc.com/docs/protocol/#streaming-response)
+and HTTP EOF. Frames are uncompressed JSON up to 4 MiB. Errors can arrive
+after valid messages. Closing the stream or client releases a blocked reader.
+Interrupting a read also stops the local call. None of these actions cancels
+the underlying job. The explicit duration covers opening and reading the
+whole stream, including pauses between reads.
+
+- **Watches** start with a snapshot. You can watch a graph snapshot,
+  snapshot build, table snapshot, inference endpoint, prediction run,
+  training run or training study. Pass a name such as
+  `client.watchTableSnapshot("events", Duration.ofMinutes(5))` to pin the
+  first snapshot’s UID. Pass a `Resource` with known namespace, name and
+  UID to require that identity from the start. Every event must match the
+  pinned identity. After the server’s 15-minute lifetime,
+  open a new watch with the same UID and remaining caller budget if needed.
+  Expect a fresh snapshot and a newly read KSA token.
+- **Logs** support graph snapshots, snapshot builds, table snapshots,
+  prediction runs and training runs. Pick a `LogTarget` from the matching
+  `list…LogTargets` response. Pass that pod and container pair to the matching
+  `stream…Logs` method. Tail 0 starts at the beginning and 1–10000 selects
+  recent lines. Set `follow` for new lines. Logs end after at most 15 minutes.
+  There is no automatic replay or gap-free resume.
+- **Downloads** use `listTableSnapshotFiles` or `listPredictionRunFiles`.
+  Pass the same owner, manifest digest and listed `ArtifactFile` to
+  `downloadTableSnapshotFile` or `downloadPredictionRunFile`. The server
+  allows five minutes to send a file. The client checks each offset, index,
+  manifest, filename, media type, size and file digest. It enforces 64 KiB
+  chunks and a 16 MiB total limit. It returns a byte array only after clean
+  completion and SHA-256 verification.
+
 ## Client behavior
 
 - **Connections.** Use `listConnectorProviders` to choose an enabled provider,
@@ -193,10 +239,10 @@ Keep the printed names and UIDs for cleanup.
   and `httpStatus()`. Check the token and its audience on `unauthenticated`
   and the KSA's workspace permissions on `permission_denied`.
 
-This checkout supports 27 unary calls and includes generated protobuf messages
+This checkout supports 33 unary calls and 14 server streams. It includes generated protobuf messages
 from [control-proto v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0)
-under `ai.prokrust.api.v1alpha1`. The client has no watch, log streaming,
-download, table profiling or online inference methods. For connectors use
+under `ai.prokrust.api.v1alpha1`. The client has no table profiling or
+online inference methods. For connectors use
 provider discovery. The 16 legacy connection methods, `InspectSource` and
 `PreviewTable` are compatibility stubs on the server.
 
@@ -206,7 +252,7 @@ provider discovery. The 16 legacy connection methods, `InspectSource` and
 sources and Javadoc JARs. A JDK with `keytool` is required. Tests create a
 temporary local certificate and use synthetic credentials.
 
-`./scripts/check.sh` also verifies regeneration and compiles both examples
+`./scripts/check.sh` also verifies regeneration and compiles all examples
 against the packaged JAR and its runtime dependencies. It needs Python 3.9+, `jq` and
 public access to the [pinned schema](sdk.lock.json). Linux x86-64 uses
 checksum-verified tools staged under `target` with `curl` and `sha256sum`.
