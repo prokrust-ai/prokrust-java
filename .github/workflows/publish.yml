@@ -3,13 +3,161 @@ on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write
-  actions: read
-  pull-requests: read
-  id-token: write
+permissions: {}
 
 jobs:
   publish:
-    if: ${{ github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced }}
-    uses: prokrust-ai/github-workflows/.github/workflows/publish.yml@150c92e7b0d1c0c8ec04d4ed5d79e69fdda2db2f
+    if: >-
+      github.repository == 'prokrust-ai/prokrust-java' &&
+      github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+      id-token: write
+    uses: prokrust-ai/github-workflows/.github/workflows/publish.yml@v1.2.0
+
+  build:
+    needs: publish
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.files.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Confirm release channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease,tagName |
+            jq -e --arg tag "$GITHUB_REF_NAME" '
+              .tagName == $tag and .isDraft == false and .isPrerelease == ($tag | contains("-rc."))'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the tagged POM and test the packaged client
+        env:
+          MAVEN_ARGS: -ntp --settings .github/maven-ci.xml
+        run: python3 -B scripts/release.py "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: files
+        with:
+          name: maven-${{ github.run_attempt }}
+          path: target/repository/
+          if-no-files-found: error
+          retention-days: 7
+
+  stage:
+    needs: build
+    permissions: {}
+    environment: maven-central
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: repository
+      - name: Sign the four tested files and assemble a Central bundle
+        working-directory: repository
+        env:
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          : "${MAVEN_GPG_KEY:?Missing signing key}" "${MAVEN_GPG_PASSPHRASE:?Missing passphrase}"
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          base="ai/prokrust/prokrust-sdk/$version/prokrust-sdk-$version"
+          test "$(find . ! -type d | wc -l)" -eq 4
+          umask 077
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$MAVEN_GPG_KEY" | gpg --batch --quiet --import
+          unset MAVEN_GPG_KEY
+          test "$(gpg --batch --with-colons --list-secret-keys | grep -c '^sec:')" -eq 1
+          for file in "$base"{.pom,.jar,-sources.jar,-javadoc.jar}; do
+            [[ -s "$file" && -f "$file" && ! -L "$file" ]]
+            printf '%s\n' "$MAVEN_GPG_PASSPHRASE" |
+              gpg --batch --no-tty --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$file"
+            gpg --batch --verify "$file.asc" "$file"
+            for alg in md5 sha1 sha256 sha512; do
+              "${alg}sum" "$file" | cut -d' ' -f1 > "$file.$alg"
+            done
+          done
+          unset MAVEN_GPG_PASSPHRASE
+          zip -q -r ../central.zip ai
+      - name: Stage once and verify the validated deployment
+        working-directory: repository
+        env:
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_PASSWORD: ${{ secrets.CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${CENTRAL_USERNAME:?Missing Portal username}" "${CENTRAL_PASSWORD:?Missing Portal password}"
+          token=$(printf '%s:%s' "$CENTRAL_USERNAME" "$CENTRAL_PASSWORD" | base64 -w0)
+          unset CENTRAL_USERNAME CENTRAL_PASSWORD
+          echo "::add-mask::$token"
+          portal=https://central.sonatype.com/api/v1/publisher
+          version=${GITHUB_REF_NAME#v}
+          base="ai/prokrust/prokrust-sdk/$version/prokrust-sdk-$version"
+          request() {
+            printf 'Authorization: Bearer %s\n' "$token" |
+              curl -sS --proto '=https' --connect-timeout 15 --max-time 90 -H @- "$@"
+          }
+          # Check both immutable releases and uploads waiting for manual approval.
+          compare() {
+            local source=$1 code file
+            local -a fetch=(request)
+            if [[ $source == public ]]; then
+              fetch=(curl -sS --proto '=https' --connect-timeout 15 --max-time 90)
+              source=https://repo.maven.apache.org/maven2
+            fi
+            for file in "$base"{.pom,.jar,-sources.jar,-javadoc.jar}; do
+              code=$("${fetch[@]}" -o "$RUNNER_TEMP/remote" -w '%{http_code}' "$source/$file") || exit 1
+              if [[ $code == 429 && $source == https://repo.maven.apache.org/maven2 ]]; then
+                source=https://maven-central.storage-download.googleapis.com/maven2
+                code=$("${fetch[@]}" -o "$RUNNER_TEMP/remote" -w '%{http_code}' "$source/$file") || exit 1
+              fi
+              if [[ $code == 404 && $file == "$base.pom" ]]; then return 1; fi
+              if [[ $code != 200 ]] || ! cmp -s "$RUNNER_TEMP/remote" "$file"; then
+                echo "Cannot confirm the existing artifact $file (HTTP $code). Inspect the deployment." >&2
+                exit 1
+              fi
+            done
+            return 0
+          }
+          if compare public; then
+            echo "Identical release already published on Maven Central." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if compare "$portal/deployments/download"; then
+            echo "Identical release already validated. Review it in the Central Portal." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          id=$(request --fail -F 'bundle=@../central.zip;type=application/octet-stream' \
+            "$portal/upload?publishingType=USER_MANAGED&name=prokrust-sdk-$version")
+          [[ $id =~ ^[0-9a-fA-F-]{36}$ ]]
+          echo "Central deployment $id" >> "$GITHUB_STEP_SUMMARY"
+          for attempt in {1..120}; do
+            state=$(request --fail -X POST "$portal/status?id=$id" | jq -er '.deploymentState')
+            case "$state" in
+              VALIDATED)
+                compare "$portal/deployment/$id/download"
+                echo "Verified all four files. Awaiting manual publication in the Central Portal." >> "$GITHUB_STEP_SUMMARY"
+                exit 0 ;;
+              PENDING|VALIDATING) sleep 10 ;;
+              *) echo "Unexpected Central state. Inspect the deployment in the Portal." >&2; exit 1 ;;
+            esac
+          done
+          echo "Central validation timed out. Check the existing deployment before retrying." >&2
+          exit 1

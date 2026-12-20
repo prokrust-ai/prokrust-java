@@ -119,51 +119,12 @@ sources and Javadoc JARs. A JDK with `keytool` is required. Tests create a
 temporary local certificate and use synthetic credentials.
 
 `./scripts/check.sh` also verifies regeneration and compiles the workflow
-against the packaged JAR and its runtime dependencies. It needs `jq` and
+against the packaged JAR and its runtime dependencies. It needs Python 3.9+, `jq` and
 public access to the [pinned schema](sdk.lock.json). Linux x86-64 uses
 checksum-verified tools staged under `target` with `curl` and `sha256sum`.
 On other platforms install Buf 1.76.0 and protoc 37.0 first. After updating
 the [control protocol](https://github.com/prokrust-ai/control-proto) pin,
 run `./scripts/generate.sh` and review the generated diff.
-
-## Maven Central release
-
-The optional `central` profile signs the POM and JARs and stages the release
-for validation. Use it only in a trusted release job for the verified
-`ai.prokrust` namespace.
-
-1. Inject the [Maven GPG plugin](https://maven.apache.org/plugins/maven-gpg-plugin/sign-mojo.html)
-   inputs from the release secret store. Set `MAVEN_GPG_KEY` to the exported
-   signing key, `MAVEN_GPG_PASSPHRASE` for a protected key and
-   `MAVEN_GPG_KEY_FINGERPRINT` when selecting from multiple keys. The pure
-   Java signer reads these variables directly. Publish the matching public key.
-2. Use a temporary Maven settings file outside the checkout with the
-   [Central Portal](https://central.sonatype.org/publish/publish-portal-maven/)
-   user token pair supplied by the job.
-
-   ```xml
-   <settings>
-     <servers>
-       <server>
-         <id>central</id>
-         <username>${env.CENTRAL_USERNAME}</username>
-         <password>${env.CENTRAL_PASSWORD}</password>
-       </server>
-     </servers>
-   </settings>
-   ```
-
-3. Run `mvn -B -s "$MAVEN_SETTINGS" -Pcentral clean deploy` with
-   `MAVEN_SETTINGS` pointing to that file. Review the validated deployment
-   and publish it in the [Portal](https://central.sonatype.com/publishing/deployments).
-   Automatic publication is disabled.
-
-For a configuration check without signing or uploading, run
-`mvn -B -Pcentral -Dgpg.skip=true verify`.
-
-## License
-
-[Apache License 2.0](LICENSE)
 
 ## Release channels
 
@@ -173,7 +134,54 @@ The shared workflow checks the merge and tags its second parent, the reviewed
 main commit. The first version is `v0.1.0-rc.1` or `v0.1.0`. Subsequent
 promotions follow the [shared version rules](https://github.com/prokrust-ai/github-workflows).
 
-The initial workflow pin tracks [control SDK support](https://github.com/prokrust-ai/github-workflows/pull/12).
-Before the first promotion, switch to the reviewed release of those workflows
-and complete release App and identity federation enrollment.
-The tag workflow creates a GitHub Release. Registry publication is separate.
+[Shared workflow v1.2.0](https://github.com/prokrust-ai/github-workflows/tree/v1.2.0)
+verifies the protected tag and creates a GitHub Release. An unprivileged job
+copies the tag version into the POM in the runner checkout. For example,
+`v0.1.0-rc.1` produces `ai.prokrust:prokrust-sdk:0.1.0-rc.1` and `v0.1.0`
+produces `ai.prokrust:prokrust-sdk:0.1.0`. It tests the client, compiles a
+consumer against the binary and checks the packaged POM, sources and Javadoc.
+
+## Maven Central release
+
+Before promoting, complete release App and promotion identity enrollment.
+[Verify the namespace](https://central.sonatype.org/register/namespace/)
+`ai.prokrust` and confirm publisher access. Publish the OpenPGP public key
+for [Central signature verification](https://central.sonatype.org/publish/requirements/).
+Restrict the GitHub environment `maven-central` to protected release tags.
+Set these environment secrets.
+
+| Secret | Value |
+| --- | --- |
+| `CENTRAL_USERNAME` | Username from the [Portal user token](https://central.sonatype.org/publish/generate-portal-token/) |
+| `CENTRAL_PASSWORD` | Password from the same token pair |
+| `MAVEN_GPG_KEY` | ASCII-armored export of one passphrase-protected OpenPGP secret signing key |
+| `MAVEN_GPG_PASSPHRASE` | Passphrase for that signing key |
+
+Rotate the token before expiry. The protected job downloads only the tested
+files. It signs each file, verifies the signatures and adds checksums. The
+[Portal API](https://central.sonatype.org/publish/publish-portal-api/) receives
+a `USER_MANAGED` bundle. Once validated, the job compares all four staged files
+with the originals. **Manual publication is required.** Review the deployment ID,
+version and signatures in the [Portal](https://central.sonatype.com/publishing/deployments).
+After approval, verify the exact dependency in a clean Maven application with
+a fresh local repository. Use the coordinates above and compile the
+[workflow example](examples/Workflow.java) without running it.
+
+### Recover an interrupted release
+
+Inspect the Portal deployment history and original job summary before retrying.
+Wait for any pending validation or publication to settle. For a validated
+deployment, check the staged files and approve the original deployment. If
+the upload never arrived, rerun the original tag workflow. It checks published
+and validated copies first and stops on mismatched files. For a failed
+validation, inspect the Portal errors before deciding whether a corrected
+version is needed. Keep tags and published versions immutable.
+
+The separate Maven `central` profile remains available to maintainers.
+`mvn -B -Pcentral -Dgpg.skip=true verify` checks configuration without signing
+or uploading. GitHub staging uses the Portal API directly, so Maven plugins
+never receive the signing key or Portal token.
+
+## License
+
+[Apache License 2.0](LICENSE)
