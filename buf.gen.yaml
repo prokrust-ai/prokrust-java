@@ -1,0 +1,11 @@
+version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: java_package_prefix
+      value: ai
+    - file_option: java_multiple_files
+      value: true
+plugins:
+  - protoc_builtin: java
+    out: .
