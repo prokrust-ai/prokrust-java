@@ -2,17 +2,23 @@
 package ai.prokrust.sdk.model;
 
 public sealed interface SelectorConfig permits
-        BigQuerySelector, GCSSelector, IcebergSelector, PaimonSelector, S3Selector, SyntheticSelector {
+        AdlsSelector, BigQuerySelector, DatabricksSelector, GCSSelector, GitHubSelector, IcebergSelector, PaimonSelector, PostgresSelector, RedshiftSelector, S3Selector, SnowflakeSelector, SyntheticSelector {
     String connectionKind();
     String apiVersion();
     String schemaVersion();
     static Class<? extends SelectorConfig> forConnection(String kind) {
         return switch (kind) {
+            case "AdlsConnection" -> AdlsSelector.class;
             case "BigQueryConnection" -> BigQuerySelector.class;
+            case "DatabricksConnection" -> DatabricksSelector.class;
             case "GCSConnection" -> GCSSelector.class;
+            case "GitHubConnection" -> GitHubSelector.class;
             case "IcebergConnection" -> IcebergSelector.class;
             case "PaimonConnection" -> PaimonSelector.class;
+            case "PostgresConnection" -> PostgresSelector.class;
+            case "RedshiftConnection" -> RedshiftSelector.class;
             case "S3Connection" -> S3Selector.class;
+            case "SnowflakeConnection" -> SnowflakeSelector.class;
             case "SyntheticConnection" -> SyntheticSelector.class;
             default -> throw new IllegalArgumentException("Unsupported connection kind");
         };
