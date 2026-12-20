@@ -1,0 +1,28 @@
+name: Verify published Java SDK
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published SDK tag (for example v0.1.0-rc.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile the example and verify the public POM and JAR
+        env:
+          TAG: ${{ inputs.tag }}
+        run: scripts/verify-consumer.sh "$TAG"

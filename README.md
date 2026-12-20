@@ -186,8 +186,10 @@ key to the GitHub Release. The final job resolves the exact dependency with
 an empty Maven cache and compiles the example without credentials.
 
 To check an existing release with Maven 3.9+, run
-`scripts/verify-consumer.sh v0.1.0-rc.1`. This compiles the example without
-submitting any work.
+`scripts/verify-consumer.sh v0.1.0-rc.1`. On GitHub, run **Verify published Java SDK**
+from `main` with the same tag. This read-only check compiles the current example,
+compares the resolved POM and JAR with anonymous downloads and verifies their
+SHA-256 checksums. It neither submits work nor republishes the release.
 
 If publication stops partway through, rerun the failed jobs for the same
 protected tag. A matching version keeps its original signatures. The workflow
