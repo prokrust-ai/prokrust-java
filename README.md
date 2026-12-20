@@ -1,6 +1,6 @@
 # Prokrust for Java
 
-Use this blocking Java 17 client to read a workspace, train a model and preview
+Use this blocking Java 17 client to prepare data, train a model and preview
 batch predictions. It calls the installation's Connect API over HTTPS with a
 Kubernetes ServiceAccount (KSA) token.
 
@@ -9,7 +9,7 @@ Kubernetes ServiceAccount (KSA) token.
 Use JDK 17 or newer. Choose an exact version from
 [GitHub Releases](https://github.com/prokrust-ai/prokrust-java/releases).
 The public `maven` branch serves the SDK without credentials. Use Maven Central
-for its dependencies. The examples select release candidate `0.1.0-rc.1`.
+for its dependencies. The examples select release candidate `0.1.0-rc.2`.
 
 ### Maven
 
@@ -27,7 +27,7 @@ Add these sections to your `pom.xml`.
   <dependency>
     <groupId>ai.prokrust</groupId>
     <artifactId>prokrust-sdk</artifactId>
-    <version>0.1.0-rc.1</version>
+    <version>0.1.0-rc.2</version>
   </dependency>
 </dependencies>
 ```
@@ -42,7 +42,7 @@ repositories {
     }
 }
 dependencies {
-    implementation("ai.prokrust:prokrust-sdk:0.1.0-rc.1")
+    implementation("ai.prokrust:prokrust-sdk:0.1.0-rc.2")
 }
 ```
 
@@ -88,6 +88,45 @@ the installation's Kubernetes API server. The SDK never follows redirects,
 opens a browser session or falls back to user credentials. Disable HTTP
 header logging to protect bearer tokens.
 
+## Prepare Synthetic inputs from scratch
+
+The authoring methods are available on `main`. The published RC2 supports the
+training and scoring workflow with existing inputs. To try authoring, build
+this checkout with [the development checks](#development).
+
+Use a disposable, enrolled workspace with the Synthetic provider enabled.
+Configure the same three environment variables as above. Your KSA needs
+provider discovery, connection and catalog creation, read and preview access.
+Run [PrepareInputs.java](examples/PrepareInputs.java) **once** from the repository
+root with the six names below free.
+
+```sh
+CP="target/example:target/prokrust-sdk-0.1.0.jar:$(cat target/runtime-classpath)"
+java -cp "$CP" PrepareInputs
+```
+
+The example discovers the installed `SyntheticConnection` type and default
+selector version. It uses [the Synthetic tutorial specs](examples/synthetic.json)
+to create `fixture`, tables `events` and `reference`, graph `event-graph` and query
+`predict-reading`. It previews and submits snapshot preparation `event-data`.
+The preview is advisory and has no UID. Submission returns immediately.
+Keep the printed names and UIDs. If a call fails, check existing resources
+before retrying. The example leaves created resources in the workspace.
+
+Check `getSourceConnection` for current `RuntimeReady`, `ArtifactAccessReady` and
+`AcceptingNewScans` conditions set to `True`. An operator may need to grant the
+connection access to artifact storage. Once the runtime is ready, optionally
+set `FIXTURE_UID` to its printed UID and run the following read-only check.
+It probes, browses and inspects the fixture after checking the installed
+capabilities and uses the returned source selector.
+
+```sh
+java -cp "$CP" PrepareInputs --inspect "$FIXTURE_UID"
+```
+
+Check both tables, the graph, query and preparation for `status.phase=Ready`
+and `status.observedGeneration` matching `generation` before starting training.
+
 ## Train and score
 
 [Workflow.java](examples/Workflow.java) uses an existing Synthetic workspace
@@ -111,11 +150,25 @@ Keep the printed names and UIDs for cleanup.
 
 ## Client behavior
 
-- **Discovery and inputs.** Use `getNamespaceSetup`, `listConnectorProviders`,
-  `getTable`, `getPredictionQuery` and `getSnapshotPreparation`.
+- **Connections.** Use `listConnectorProviders` to choose an enabled provider,
+  advertised type, selector version and capabilities. Supply UTF-8 JSON
+  objects as protobuf `ByteString` to `createSourceConnection` and
+  `SourceSelector.configJson`. ProtoJSON handles base64. The provider validates
+  its schema. Pass the type and current connection resource to
+  `probeSourceConnection`, `browseConnectorSources` and `inspectConnectorSource`.
+  Read the connector ProtoJSON bytes from `getResponseJson()`.
+- **Pagination.** For `listSourceConnections`, use 0 or 1–12 and start with
+  an empty string. Pass back `getContinueToken()` until empty. Browse starts
+  with a null parent, page size 0 or 1–1000 and `ByteString.EMPTY`. Decode
+  the connector page’s base64 `nextPageToken` to bytes for the next call.
   `listTables`, `listTrainingRuns` and `listPredictionRuns` return lazy page
   cursors. Request 0 for the default page size or 1–500 explicitly. Restart
   the list if the server returns `out_of_range` for an expired token.
+- **Catalog.** Use `getNamespaceSetup`, `getTable`, `getGraph`,
+  `getPredictionQuery` and `getSnapshotPreparation` to inspect inputs.
+  Pass complete spec objects to `createTable`, `createGraph`,
+  `createPredictionQuery`, `previewSnapshotPreparation` and
+  `createSnapshotPreparation`.
 - **Runs.** Pass the CRD's `spec` object to `createTrainingRun` or
   `createPredictionRun` as a protobuf `Struct`. `ProkrustClient.parseSpec`
   reads a JSON object. Keep seed strings quoted. Struct numbers must be
@@ -140,7 +193,8 @@ Keep the printed names and UIDs for cleanup.
   and `httpStatus()`. Check the token and its audience on `unauthenticated`
   and the KSA's workspace permissions on `permission_denied`.
 
-Version 0.1 supports 15 unary calls. It includes generated protobuf messages
+This checkout supports 27 unary calls and includes generated protobuf messages
+from [control-proto v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0)
 under `ai.prokrust.api.v1alpha1`. The client has no watch, log streaming,
 download, table profiling or online inference methods. For connectors use
 provider discovery. The 16 legacy connection methods, `InspectSource` and
@@ -152,7 +206,7 @@ provider discovery. The 16 legacy connection methods, `InspectSource` and
 sources and Javadoc JARs. A JDK with `keytool` is required. Tests create a
 temporary local certificate and use synthetic credentials.
 
-`./scripts/check.sh` also verifies regeneration and compiles the workflow
+`./scripts/check.sh` also verifies regeneration and compiles both examples
 against the packaged JAR and its runtime dependencies. It needs Python 3.9+, `jq` and
 public access to the [pinned schema](sdk.lock.json). Linux x86-64 uses
 checksum-verified tools staged under `target` with `curl` and `sha256sum`.

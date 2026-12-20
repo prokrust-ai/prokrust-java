@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-# prokrust-ai/control-proto v0.6.0-rc.5
+# The immutable Buf commit and matching Git release are recorded in sdk.lock.json.
 schema=$(jq -er '.control.module + ":" + .control.commit' sdk.lock.json)
 [ "$(buf --version)" = 1.76.0 ] && [ "$(protoc --version)" = 'libprotoc 37.0' ] || {
   echo 'Install Buf 1.76.0 and protoc 37.0 first.' >&2
