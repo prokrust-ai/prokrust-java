@@ -16,8 +16,11 @@ import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -464,11 +467,22 @@ public final class ProkrustClient implements AutoCloseable {
     /** Start at offset zero, then pass nextOffset while hasMore is true. Offsets are unsigned int bits. */
     public ListArtifactFilesResponse listPredictionRunFiles(Resource run, int offset, int pageSize)
             throws IOException, InterruptedException {
+        return listFiles(PREDICTION + "ListPredictionRunFiles", run, offset, pageSize);
+    }
+
+    /** List a table snapshot's published files. Start at offset zero. */
+    public ListArtifactFilesResponse listTableSnapshotFiles(Resource snapshot, int offset, int pageSize)
+            throws IOException, InterruptedException {
+        return listFiles(CATALOG + "ListTableSnapshotFiles", snapshot, offset, pageSize);
+    }
+
+    private ListArtifactFilesResponse listFiles(String method, Resource run, int offset, int pageSize)
+            throws IOException, InterruptedException {
         checkIdentity(run);
         if (pageSize < 0 || pageSize > 100) throw new IllegalArgumentException("File page size must be 0..100");
         var request = ListArtifactFilesRequest.newBuilder().setNamespace(namespace).setName(run.getName())
                 .setUid(run.getUid()).setOffset(offset).setPageSize(pageSize).build();
-        var page = transport.call(PREDICTION + "ListPredictionRunFiles", request,
+        var page = transport.call(method, request,
                 ListArtifactFilesResponse.getDefaultInstance());
         if (page.getManifestDigest().isBlank()) throw new IOException("Missing manifest digest");
         if (page.getHasMore() && Integer.compareUnsigned(page.getNextOffset(), offset) <= 0) {
@@ -494,5 +508,263 @@ public final class ProkrustClient implements AutoCloseable {
             throw new IOException("Row offset did not advance");
         }
         return page;
+    }
+
+    /** Watch a GraphSnapshot by name, pinning the UID from its initial snapshot. */
+    public RpcStream<WatchResourceResponse> watchGraphSnapshot(String name, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(CATALOG + "WatchGraphSnapshot", name, "", limit);
+    }
+
+    /** Watch one GraphSnapshot by UID, starting with the current snapshot. */
+    public RpcStream<WatchResourceResponse> watchGraphSnapshot(Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(CATALOG + "WatchGraphSnapshot", resource, limit);
+    }
+
+    /** Watch a SnapshotBuild by name, pinning the UID from its initial snapshot. */
+    public RpcStream<WatchResourceResponse> watchSnapshotBuild(String name, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(CATALOG + "WatchSnapshotBuild", name, "", limit);
+    }
+
+    /** Watch one SnapshotBuild by UID, starting with the current snapshot. */
+    public RpcStream<WatchResourceResponse> watchSnapshotBuild(Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(CATALOG + "WatchSnapshotBuild", resource, limit);
+    }
+
+    /** Watch a TableSnapshot by name, pinning the UID from its initial snapshot. */
+    public RpcStream<WatchResourceResponse> watchTableSnapshot(String name, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(CATALOG + "WatchTableSnapshot", name, "", limit);
+    }
+
+    /** Watch one TableSnapshot by UID, starting with the current snapshot. */
+    public RpcStream<WatchResourceResponse> watchTableSnapshot(Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(CATALOG + "WatchTableSnapshot", resource, limit);
+    }
+
+    /** Watch a InferenceEndpoint by name, pinning the UID from its initial snapshot. */
+    public RpcStream<WatchResourceResponse> watchInferenceEndpoint(String name, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(PREDICTION + "WatchInferenceEndpoint", name, "", limit);
+    }
+
+    /** Watch one InferenceEndpoint by UID, starting with the current snapshot. */
+    public RpcStream<WatchResourceResponse> watchInferenceEndpoint(Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(PREDICTION + "WatchInferenceEndpoint", resource, limit);
+    }
+
+    /** Watch a PredictionRun by name, pinning the UID from its initial snapshot. */
+    public RpcStream<WatchResourceResponse> watchPredictionRun(String name, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(PREDICTION + "WatchPredictionRun", name, "", limit);
+    }
+
+    /** Watch one PredictionRun by UID, starting with the current snapshot. */
+    public RpcStream<WatchResourceResponse> watchPredictionRun(Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(PREDICTION + "WatchPredictionRun", resource, limit);
+    }
+
+    /** Watch a TrainingRun by name, pinning the UID from its initial snapshot. */
+    public RpcStream<WatchResourceResponse> watchTrainingRun(String name, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(TRAINING + "WatchTrainingRun", name, "", limit);
+    }
+
+    /** Watch one TrainingRun by UID, starting with the current snapshot. */
+    public RpcStream<WatchResourceResponse> watchTrainingRun(Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(TRAINING + "WatchTrainingRun", resource, limit);
+    }
+
+    /** Watch a TrainingStudy by name, pinning the UID from its initial snapshot. */
+    public RpcStream<WatchResourceResponse> watchTrainingStudy(String name, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(TRAINING + "WatchTrainingStudy", name, "", limit);
+    }
+
+    /** Watch one TrainingStudy by UID, starting with the current snapshot. */
+    public RpcStream<WatchResourceResponse> watchTrainingStudy(Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        return watch(TRAINING + "WatchTrainingStudy", resource, limit);
+    }
+
+    private RpcStream<WatchResourceResponse> watch(String method, Resource resource, Duration limit)
+            throws IOException, InterruptedException {
+        checkIdentity(resource);
+        return watch(method, resource.getName(), resource.getUid(), limit);
+    }
+
+    private RpcStream<WatchResourceResponse> watch(String method, String name, String uid, Duration limit)
+            throws IOException, InterruptedException {
+        var request = WatchResourceRequest.newBuilder().setNamespace(namespace)
+                .setName(required(name, "name")).setUid(uid).build();
+        return transport.stream(method, request, WatchResourceResponse.getDefaultInstance(), limit,
+                new RpcStream.Validator<>() {
+                    private String pinned = uid;
+                    private boolean initial = true;
+                    private boolean deleted;
+
+                    public void check(WatchResourceResponse event) throws IOException {
+                        if (event == null) {
+                            if (initial) throw new IOException("Watch ended without a snapshot");
+                            return;
+                        }
+                        var observed = checkResponse(event.getResource(), name);
+                        if (initial && pinned.isEmpty()) pinned = observed.getUid();
+                        if (!pinned.equals(observed.getUid())) throw new IOException("Resource UID changed");
+                        var type = event.getType();
+                        if (deleted || (initial && type != WatchEventType.WATCH_EVENT_TYPE_SNAPSHOT)
+                                || type == WatchEventType.WATCH_EVENT_TYPE_UNSPECIFIED
+                                || type == WatchEventType.UNRECOGNIZED) {
+                            throw new IOException("Unexpected watch event");
+                        }
+                        initial = false;
+                        deleted = type == WatchEventType.WATCH_EVENT_TYPE_DELETED;
+                    }
+                });
+    }
+
+    /** List workflow pods and containers authorized for this GraphSnapshot. */
+    public ListLogTargetsResponse listGraphSnapshotLogTargets(Resource owner) throws IOException, InterruptedException {
+        return logTargets(CATALOG + "ListGraphSnapshotLogTargets", owner);
+    }
+
+    /** Read one GraphSnapshot log target without automatic replay. Zero tail lines starts at the beginning. */
+    public RpcStream<StreamLogsResponse> streamGraphSnapshotLogs(Resource owner, LogTarget target,
+            int tailLines, boolean follow, Duration limit) throws IOException, InterruptedException {
+        return logs(CATALOG + "StreamGraphSnapshotLogs", owner, target, tailLines, follow, limit);
+    }
+
+    /** List workflow pods and containers authorized for this SnapshotBuild. */
+    public ListLogTargetsResponse listSnapshotBuildLogTargets(Resource owner) throws IOException, InterruptedException {
+        return logTargets(CATALOG + "ListSnapshotBuildLogTargets", owner);
+    }
+
+    /** Read one SnapshotBuild log target without automatic replay. Zero tail lines starts at the beginning. */
+    public RpcStream<StreamLogsResponse> streamSnapshotBuildLogs(Resource owner, LogTarget target,
+            int tailLines, boolean follow, Duration limit) throws IOException, InterruptedException {
+        return logs(CATALOG + "StreamSnapshotBuildLogs", owner, target, tailLines, follow, limit);
+    }
+
+    /** List workflow pods and containers authorized for this TableSnapshot. */
+    public ListLogTargetsResponse listTableSnapshotLogTargets(Resource owner) throws IOException, InterruptedException {
+        return logTargets(CATALOG + "ListTableSnapshotLogTargets", owner);
+    }
+
+    /** Read one TableSnapshot log target without automatic replay. Zero tail lines starts at the beginning. */
+    public RpcStream<StreamLogsResponse> streamTableSnapshotLogs(Resource owner, LogTarget target,
+            int tailLines, boolean follow, Duration limit) throws IOException, InterruptedException {
+        return logs(CATALOG + "StreamTableSnapshotLogs", owner, target, tailLines, follow, limit);
+    }
+
+    /** List workflow pods and containers authorized for this PredictionRun. */
+    public ListLogTargetsResponse listPredictionRunLogTargets(Resource owner) throws IOException, InterruptedException {
+        return logTargets(PREDICTION + "ListPredictionRunLogTargets", owner);
+    }
+
+    /** Read one PredictionRun log target without automatic replay. Zero tail lines starts at the beginning. */
+    public RpcStream<StreamLogsResponse> streamPredictionRunLogs(Resource owner, LogTarget target,
+            int tailLines, boolean follow, Duration limit) throws IOException, InterruptedException {
+        return logs(PREDICTION + "StreamPredictionRunLogs", owner, target, tailLines, follow, limit);
+    }
+
+    /** List workflow pods and containers authorized for this TrainingRun. */
+    public ListLogTargetsResponse listTrainingRunLogTargets(Resource owner) throws IOException, InterruptedException {
+        return logTargets(TRAINING + "ListTrainingRunLogTargets", owner);
+    }
+
+    /** Read one TrainingRun log target without automatic replay. Zero tail lines starts at the beginning. */
+    public RpcStream<StreamLogsResponse> streamTrainingRunLogs(Resource owner, LogTarget target,
+            int tailLines, boolean follow, Duration limit) throws IOException, InterruptedException {
+        return logs(TRAINING + "StreamTrainingRunLogs", owner, target, tailLines, follow, limit);
+    }
+
+    private ListLogTargetsResponse logTargets(String method, Resource owner) throws IOException, InterruptedException {
+        checkIdentity(owner);
+        var request = ListLogTargetsRequest.newBuilder().setNamespace(namespace)
+                .setName(owner.getName()).setUid(owner.getUid()).build();
+        var response = transport.call(method, request, ListLogTargetsResponse.getDefaultInstance());
+        for (var target : response.getTargetsList()) {
+            if (target.getPodName().isBlank() || target.getContainer().isBlank()) {
+                throw new IOException("Incomplete log target");
+            }
+        }
+        return response;
+    }
+
+    private RpcStream<StreamLogsResponse> logs(String method, Resource owner, LogTarget target,
+            int tailLines, boolean follow, Duration limit) throws IOException, InterruptedException {
+        checkIdentity(owner);
+        if (tailLines < 0 || tailLines > 10_000) throw new IllegalArgumentException("Tail lines must be 0..10000");
+        var request = StreamLogsRequest.newBuilder().setNamespace(namespace)
+                .setName(owner.getName()).setUid(owner.getUid()).setPodName(required(target.getPodName(), "pod name"))
+                .setContainer(required(target.getContainer(), "container")).setTailLines(tailLines).setFollow(follow).build();
+        return transport.stream(method, request, StreamLogsResponse.getDefaultInstance(), limit, line -> {
+            if (line != null && (!target.getPodName().equals(line.getPodName())
+                    || !target.getContainer().equals(line.getContainer()))) {
+                throw new IOException("Unexpected log target");
+            }
+        });
+    }
+
+    /** Download a listed table file, returning bytes only after complete SHA-256 verification. */
+    public byte[] downloadTableSnapshotFile(Resource snapshot, String manifestDigest, ArtifactFile file, Duration limit)
+            throws IOException, InterruptedException {
+        return download(CATALOG + "DownloadTableSnapshotFile", snapshot, manifestDigest, file, limit);
+    }
+
+    /** Download a listed prediction file, returning bytes only after complete SHA-256 verification. */
+    public byte[] downloadPredictionRunFile(Resource run, String manifestDigest, ArtifactFile file, Duration limit)
+            throws IOException, InterruptedException {
+        return download(PREDICTION + "DownloadPredictionRunFile", run, manifestDigest, file, limit);
+    }
+
+    private byte[] download(String method, Resource owner, String manifest, ArtifactFile file, Duration limit)
+            throws IOException, InterruptedException {
+        checkIdentity(owner);
+        if (!manifest.matches("sha256:[0-9a-f]{64}") || !file.getDigest().matches("sha256:[0-9a-f]{64}")) {
+            throw new IllegalArgumentException("Expected SHA-256 manifest and file digests from a file listing");
+        }
+        long size = file.getSizeBytes();
+        if (size < 0 || size > 16 * 1024 * 1024) throw new IllegalArgumentException("File exceeds 16 MiB");
+        var request = DownloadArtifactFileRequest.newBuilder().setNamespace(namespace).setName(owner.getName())
+                .setUid(owner.getUid()).setManifestDigest(manifest).setFileIndex(file.getIndex()).build();
+        byte[] bytes = new byte[(int) size];
+        int offset = 0;
+        boolean received = false;
+        try (var stream = transport.stream(method, request, DownloadArtifactFileResponse.getDefaultInstance(),
+                limit, ignored -> { })) {
+            for (var chunk = stream.next(); chunk != null; chunk = stream.next()) {
+                var actual = chunk.getFile();
+                int length = chunk.getData().size();
+                if (!manifest.equals(chunk.getManifestDigest()) || !chunk.hasFile()
+                        || file.getIndex() != actual.getIndex() || size != actual.getSizeBytes()
+                        || !file.getFilename().equals(actual.getFilename())
+                        || !file.getMediaType().equals(actual.getMediaType())
+                        || !file.getDigest().equals(actual.getDigest()) || chunk.getOffset() != offset
+                        || length > 64 * 1024 || length > size - offset || (length == 0 && (received || size != 0))) {
+                    throw new IOException("Download identity or byte sequence changed");
+                }
+                chunk.getData().copyTo(bytes, offset);
+                offset += length;
+                received = true;
+            }
+        }
+        if (!received || offset != size) throw new IOException("Incomplete download");
+        try {
+            var hash = MessageDigest.getInstance("SHA-256").digest(bytes);
+            if (!file.getDigest().equals("sha256:" + HexFormat.of().formatHex(hash))) {
+                throw new IOException("Downloaded file checksum mismatch");
+            }
+        } catch (NoSuchAlgorithmException e) {
+            throw new AssertionError(e); // SHA-256 is mandatory in Java 17.
+        }
+        return bytes;
     }
 }
