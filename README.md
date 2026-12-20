@@ -6,17 +6,51 @@ Kubernetes ServiceAccount (KSA) token.
 
 ## Install
 
-Build from this checkout with JDK 17 or newer and Maven 3.9 or newer.
-`mvn -B clean install` installs the library in your local Maven repository.
-Add this dependency to your application.
+Use JDK 17 or newer. Choose an exact version from
+[GitHub Releases](https://github.com/prokrust-ai/prokrust-java/releases).
+The public `maven` branch serves the SDK without credentials. Use Maven Central
+for its dependencies. The examples select release candidate `0.1.0-rc.1`.
+
+### Maven
+
+Add these sections to your `pom.xml`.
 
 ```xml
-<dependency>
-  <groupId>ai.prokrust</groupId>
-  <artifactId>prokrust-sdk</artifactId>
-  <version>0.1.0</version>
-</dependency>
+<repositories>
+  <repository>
+    <id>prokrust</id>
+    <url>https://raw.githubusercontent.com/prokrust-ai/prokrust-java/maven</url>
+    <snapshots><enabled>false</enabled></snapshots>
+  </repository>
+</repositories>
+<dependencies>
+  <dependency>
+    <groupId>ai.prokrust</groupId>
+    <artifactId>prokrust-sdk</artifactId>
+    <version>0.1.0-rc.1</version>
+  </dependency>
+</dependencies>
 ```
+
+### Gradle Kotlin DSL
+
+```kotlin
+repositories {
+    mavenCentral()
+    maven("https://raw.githubusercontent.com/prokrust-ai/prokrust-java/maven") {
+        content { includeModule("ai.prokrust", "prokrust-sdk") }
+    }
+}
+dependencies {
+    implementation("ai.prokrust:prokrust-sdk:0.1.0-rc.1")
+}
+```
+
+For an offline copy, download the Maven ZIP from the release and extract it
+to a local repository directory. The archive contains the POM, binary, sources,
+Javadoc, checksums and detached signatures. Verify those signatures with the
+release's `signing-key.asc` after confirming fingerprint
+`1232D004354531CB3BCFC5AF44FBC12EECE79018`.
 
 ## List tables
 
@@ -141,46 +175,35 @@ copies the tag version into the POM in the runner checkout. For example,
 produces `ai.prokrust:prokrust-sdk:0.1.0`. It tests the client, compiles a
 consumer against the binary and checks the packaged POM, sources and Javadoc.
 
-## Maven Central release
+## Signed distribution
 
-Before promoting, complete release App and promotion identity enrollment.
-[Verify the namespace](https://central.sonatype.org/register/namespace/)
-`ai.prokrust` and confirm publisher access. Publish the OpenPGP public key
-for [Central signature verification](https://central.sonatype.org/publish/requirements/).
-Restrict the GitHub environment `maven-central` to protected release tags.
-Set these environment secrets.
+The protected `maven-central` signing environment supplies only
+`MAVEN_GPG_KEY` and `MAVEN_GPG_PASSPHRASE` to an isolated signing step.
+A separate job verifies the pinned signing key, signatures, coordinates and
+checksums. Its repository-scoped GitHub token appends one version to the
+`maven` branch and attaches the POM, three JARs, signed-file ZIP and public
+key to the GitHub Release. The final job resolves the exact dependency with
+an empty Maven cache and compiles the example without credentials.
 
-| Secret | Value |
-| --- | --- |
-| `CENTRAL_USERNAME` | Username from the [Portal user token](https://central.sonatype.org/publish/generate-portal-token/) |
-| `CENTRAL_PASSWORD` | Password from the same token pair |
-| `MAVEN_GPG_KEY` | ASCII-armored export of one passphrase-protected OpenPGP secret signing key |
-| `MAVEN_GPG_PASSPHRASE` | Passphrase for that signing key |
+To check an existing release with Maven 3.9+, run
+`scripts/verify-consumer.sh v0.1.0-rc.1`. This compiles the example without
+submitting any work.
 
-Rotate the token before expiry. The protected job downloads only the tested
-files. It signs each file, verifies the signatures and adds checksums. The
-[Portal API](https://central.sonatype.org/publish/publish-portal-api/) receives
-a `USER_MANAGED` bundle. Once validated, the job compares all four staged files
-with the originals. **Manual publication is required.** Review the deployment ID,
-version and signatures in the [Portal](https://central.sonatype.com/publishing/deployments).
-After approval, verify the exact dependency in a clean Maven application with
-a fresh local repository. Use the coordinates above and compile the
-[workflow example](examples/Workflow.java) without running it.
+If publication stops partway through, rerun the failed jobs for the same
+protected tag. A matching version keeps its original signatures. The workflow
+uploads missing assets only. Conflicting bytes, an immutable release with
+missing assets, or a failed push stop the workflow. Inspect the release and
+branch before retrying. Never force-push the repository or replace assets.
 
-### Recover an interrupted release
+### Optional Maven Central deployment
 
-Inspect the Portal deployment history and original job summary before retrying.
-Wait for any pending validation or publication to settle. For a validated
-deployment, check the staged files and approve the original deployment. If
-the upload never arrived, rerun the original tag workflow. It checks published
-and validated copies first and stops on mismatched files. For a failed
-validation, inspect the Portal errors before deciding whether a corrected
-version is needed. Keep tags and published versions immutable.
-
-The separate Maven `central` profile remains available to maintainers.
-`mvn -B -Pcentral -Dgpg.skip=true verify` checks configuration without signing
-or uploading. GitHub staging uses the Portal API directly, so Maven plugins
-never receive the signing key or Portal token.
+The tag workflow makes no Central submission. The separate Maven `central`
+profile remains available for an independently authorized manual deployment
+after namespace verification and [publisher eligibility review](https://central.sonatype.org/publish/maven-central-publishing-limits/).
+`mvn -B -Pcentral -Dgpg.skip=true verify` checks the profile without signing
+or uploading. Keep any [Portal token](https://central.sonatype.org/publish/generate-portal-token/)
+in external Maven settings under server ID `central`. The profile requires
+manual approval after validation.
 
 ## License
 
