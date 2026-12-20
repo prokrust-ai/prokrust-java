@@ -102,27 +102,43 @@ def checks(s, var, label, depth=0):
     return out
 
 
-def condition(rule):
+def condition(rule, properties):
     terms = [field(k) + " != null" for k in rule.get("required", [])]
     for k, val in rule.get("properties", {}).items():
         var = field(k)
-        terms.append(f"{var} == null" if val is False else
-                     f'({var} == null || {var} == {title(var)}.{constant(val["const"])})')
+        if val is False:
+            terms.append(f"{var} == null")
+            continue
+        if set(val) == {"pattern"}:
+            test = f'{var}.matches({json.dumps(val["pattern"])})'
+        elif set(val) in ({"const"}, {"enum"}):
+            values = val["enum"] if "enum" in val else [val["const"]]
+            if "enum" in properties[k]:
+                test = " || ".join(f"{var} == {title(var)}.{constant(v)}" for v in values)
+            else:
+                test = " || ".join(f"{var}.equals({json.dumps(v)})" for v in values)
+        else:
+            raise ValueError(f"Unsupported conditional property: {k} {val}")
+        # JSON Schema 'properties' only constrains a field when it is present.
+        terms.append(f"({var} == null || {test})")
     if "not" in rule:
-        terms.append(f'!({condition(rule["not"])})')
-    return " && ".join(terms)
+        terms.append(f'!({condition(rule["not"], properties)})')
+    return " && ".join(terms) or "true"
 
 
 def constraints(s, path):
     # Structural provider rules and common cross-field CRD invariants.
+    properties = s["properties"]
     if "oneOf" in s:
-        cases = ", ".join(condition(rule) for rule in s["oneOf"])
+        cases = ", ".join(condition(rule, properties) for rule in s["oneOf"])
         yield f'Checks.one("{path}", {cases});'
     if "if" in s:
-        yield (f'Checks.require(({condition(s["if"])}) ? {condition(s["then"])} : '
-               f'{condition(s["else"])}, "{path}");')
+        test = condition(s["if"], properties)
+        yes = condition(s.get("then", {}), properties)
+        no = condition(s.get("else", {}), properties)
+        yield f'Checks.require(({test}) ? {yes} : {no}, "{path}");'
     if "not" in s:
-        yield f'Checks.require(!({condition(s["not"])}), "{path}");'
+        yield f'Checks.require(!({condition(s["not"], properties)}), "{path}");'
     for trigger, fields in s.get("dependentRequired", {}).items():
         for required in fields:
             yield f'Checks.require({trigger} == null || {required} != null, "{path}.{required}");'
