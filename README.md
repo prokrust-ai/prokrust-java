@@ -194,6 +194,80 @@ whole stream, including pauses between reads.
   chunks and a 16 MiB total limit. It returns a byte array only after clean
   completion and SHA-256 verification.
 
+## Update, cancel and retry
+
+These methods are available on `main`. Keep the current `Resource` returned by
+a read or watch. Updates, title changes, cancellations and deletions send its
+namespace, name, UID and opaque `resourceVersion`. After an `aborted` conflict,
+read the current object again and reassess the change. The SDK sends a write
+once. If the outcome is uncertain, reconcile by identity before another write.
+
+For kinds without a dedicated Get helper, supply a current projection from
+Kubernetes. Copy each field from the same read.
+
+```java
+var current = Resource.newBuilder().setNamespace(namespace).setName(name)
+        .setUid(uid).setResourceVersion(resourceVersion).build();
+```
+
+- **Replace a spec** with `updateTable`, `updateGraph`, `updatePredictionQuery`,
+  `updateProkrustPolicy`, `updateBallistaCluster` or `updateInferenceEndpoint`.
+  Start with the latest full spec. Omitted fields may be removed or reset
+  by admission. Pass the complete replacement as a protobuf `Struct`.
+- **Set a title** with `client.setResourceTitle("Table", current, "Events")`.
+  A single line can contain up to 120 characters after trimming. Passing
+  `""` explicitly clears the title. A missing title is invalid.
+- **Cancel work** with the matching cancel method. Follow status until
+  cleanup completes. `cancelSnapshotBuild` returns the observed build and
+  a disposition indicating requested, already terminal or too late.
+- **Retry a snapshot** with
+  `client.retrySnapshot("TableSnapshot", snapshot, requestId)` or use
+  `"GraphSnapshot"`. This command pins the snapshot UID and uses an ID of
+  8–64 lowercase letters, digits or hyphens. Persist the ID and any resource
+  or placement overrides. An identical replay recovers the original build.
+  The client checks the returned build’s request ID and snapshot reference.
+- **Retry a preparation** with `retrySnapshotPreparation`. Pass a stable
+  8–64 byte command ID, `status.observedCommandSequence + 1`, and 1–65 exact
+  `BuildAttemptReference` values from the failed steps’ `lastBuildRef`.
+  Copy name, UID and ordinal after cleanup is `Clean`. Resource overrides
+  are keyed by selected table alias or `$graph`. Pass `Map.of()` for none.
+  An identical replay must retain the original sequence, attempts and body.
+
+## Review deletion
+
+[ReviewDeletion.java](examples/ReviewDeletion.java) is read-only. With the
+same environment and [local build](#development), set `QUERY_UID` to the
+current UID of `predict-reading` and run this command.
+
+```sh
+CP="target/example:target/prokrust-sdk-0.1.0.jar:$(cat target/runtime-classpath)"
+java -cp "$CP" ReviewDeletion PredictionQuery predict-reading "$QUERY_UID"
+```
+
+Call `client.reviewDeletion(kind, name, uid)` or pass `kind` and a `Resource`.
+Inspect `review.response()` for permissions, ownership, dependants, active
+work, finalizers and retention. Use the reviewed version in
+`review.resource()` for ordinary deletion. Acknowledgement means a request
+was accepted. Cleanup may still be in progress.
+
+Ordinary `deleteTrainingStudy` preserves child runs. Ordinary
+`deletePredictionQuery` requires an empty query. Neither method escalates
+to deleting children. Provider connections use
+`deleteSourceConnection(type, current)` with their discovered type.
+Web API v0.41.0 blocks BallistaCluster and InferenceEndpoint deletion
+pending support for draining these runtimes.
+
+Only after explicit approval to remove **all reviewed children**, use
+`deletePredictionQueryCascade(review, requestId)` or
+`deleteTrainingStudyWithChildren(review, requestId)` on the same client.
+Inspect the nested permission decision. An approved query cascade can
+have ordinary `allowed=false`. The SDK requires known permissions, no
+query blockers and exact child identities from the appropriate review.
+Query cascades allow up to 512 children and can cancel active work. Study
+child removal allows up to 16 TrainingRuns. Persist a unique 8–64 character
+ID for this intent. Reuse it with the same review if interrupted. Review
+any changed inventory again before approving another intent.
+
 ## Client behavior
 
 - **Connections.** Use `listConnectorProviders` to choose an enabled provider,
@@ -239,7 +313,7 @@ whole stream, including pauses between reads.
   and `httpStatus()`. Check the token and its audience on `unauthenticated`
   and the KSA's workspace permissions on `permission_denied`.
 
-This checkout supports 33 unary calls and 14 server streams. It includes generated protobuf messages
+This checkout supports 66 unary calls and 14 server streams. It includes generated protobuf messages
 from [control-proto v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0)
 under `ai.prokrust.api.v1alpha1`. The client has no table profiling or
 online inference methods. For connectors use
