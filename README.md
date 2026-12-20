@@ -4,16 +4,16 @@ Use this blocking Java 17 client to prepare data, train a model and preview
 batch predictions. It calls the installation's Connect API over HTTPS with a
 Kubernetes ServiceAccount (KSA) token.
 
-**Breaking change on main.** Typed Java models now replace raw spec and
-selector inputs. The published [v0.2.0](https://github.com/prokrust-ai/prokrust-java/tree/v0.2.0)
-predates these signatures. Build this checkout to use the typed examples.
+**Breaking change in 0.3.0.** [Typed Java models](#build-and-edit-a-typed-spec)
+replace raw spec and selector inputs. When upgrading from an earlier version,
+use the matching model builder for each create, preview, update or retry.
 
 ## Install
 
 Use JDK 17 or newer. Choose an exact version from
 [GitHub Releases](https://github.com/prokrust-ai/prokrust-java/releases).
 The public `maven` branch serves the SDK without credentials. Use Maven Central
-for its dependencies. These installation snippets use stable version `0.2.0`.
+for its dependencies. These installation snippets use stable version `0.3.0`.
 
 ### Maven
 
@@ -31,7 +31,7 @@ Add these sections to your `pom.xml`.
   <dependency>
     <groupId>ai.prokrust</groupId>
     <artifactId>prokrust-sdk</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
   </dependency>
 </dependencies>
 ```
@@ -46,7 +46,7 @@ repositories {
     }
 }
 dependencies {
-    implementation("ai.prokrust:prokrust-sdk:0.2.0")
+    implementation("ai.prokrust:prokrust-sdk:0.3.0")
 }
 ```
 
@@ -56,8 +56,9 @@ Javadoc, checksums and detached signatures. Verify those signatures with the
 release's `signing-key.asc` after confirming fingerprint
 `1232D004354531CB3BCFC5AF44FBC12EECE79018`.
 
-To run this checkout's examples, [build them](#development) once from
-the repository root.
+To run the examples for this release, check out
+[v0.3.0](https://github.com/prokrust-ai/prokrust-java/tree/v0.3.0)
+and [build them](#development) once from the repository root.
 The local build uses the development POM's `0.1.0` filename.
 The release workflow sets the published version from the tag.
 
@@ -479,8 +480,8 @@ main commit. After the first tag, promotions follow the
 [Shared workflow v1.2.0](https://github.com/prokrust-ai/github-workflows/tree/v1.2.0)
 verifies the protected tag and creates a GitHub Release. An unprivileged job
 copies the tag version into the POM in the runner checkout. For example,
-`v0.1.0-rc.1` produces `ai.prokrust:prokrust-sdk:0.1.0-rc.1` and `v0.2.0`
-produces `ai.prokrust:prokrust-sdk:0.2.0`. It tests the client, compiles a
+`v0.1.0-rc.1` produces `ai.prokrust:prokrust-sdk:0.1.0-rc.1` and `v0.3.0`
+produces `ai.prokrust:prokrust-sdk:0.3.0`. It tests the client, compiles a
 consumer against the binary and checks the packaged POM, sources and Javadoc.
 
 ## Signed distribution
@@ -494,7 +495,7 @@ key to the GitHub Release. The final job resolves the exact dependency with
 an empty Maven cache and compiles the example without credentials.
 
 To check an existing release with Maven 3.9+, run
-`scripts/verify-consumer.sh v0.2.0`. On GitHub, run **Verify published Java SDK**
+`scripts/verify-consumer.sh v0.3.0`. On GitHub, run **Verify published Java SDK**
 from `main` with the same tag. This read-only check compiles a consumer,
 compares the resolved POM and JAR with anonymous downloads and verifies their
 SHA-256 checksums. It neither submits work nor republishes the release.
