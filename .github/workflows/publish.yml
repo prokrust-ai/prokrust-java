@@ -1,0 +1,153 @@
+name: Publish
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'prokrust-ai/prokrust-java' &&
+      github.ref_protected && github.event.created && !github.event.deleted && !github.event.forced
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+      id-token: write
+    uses: prokrust-ai/github-workflows/.github/workflows/publish.yml@v1.2.0
+
+  build:
+    needs: publish
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      artifact: ${{ steps.files.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Confirm release channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" --json isDraft,isPrerelease,tagName |
+            jq -e --arg tag "$GITHUB_REF_NAME" '
+              .tagName == $tag and .isDraft == false and .isPrerelease == ($tag | contains("-rc."))'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the tagged POM and test the packaged client
+        env:
+          MAVEN_ARGS: -ntp --settings .github/maven-ci.xml
+        run: python3 -B scripts/release.py "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: files
+        with:
+          name: maven-${{ github.run_attempt }}
+          path: target/repository/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    needs: build
+    permissions: {}
+    environment: maven-central
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.signed.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: repository
+      - name: Sign and checksum the four tested files
+        working-directory: repository
+        env:
+          MAVEN_GPG_KEY: ${{ secrets.MAVEN_GPG_KEY }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          : "${MAVEN_GPG_KEY:?Missing signing key}" "${MAVEN_GPG_PASSPHRASE:?Missing passphrase}"
+          version=${GITHUB_REF_NAME#v}
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$ ]]
+          base="ai/prokrust/prokrust-sdk/$version/prokrust-sdk-$version"
+          test "$(find . ! -type d | wc -l)" -eq 4
+          umask 077
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$MAVEN_GPG_KEY" | gpg --batch --quiet --import
+          unset MAVEN_GPG_KEY
+          gpg --batch --armor --export 1232D004354531CB3BCFC5AF44FBC12EECE79018 > signing-key.asc
+          test -s signing-key.asc
+          test "$(gpg --batch --with-colons --list-secret-keys | grep -c '^sec:')" -eq 1
+          for file in "$base"{.pom,.jar,-sources.jar,-javadoc.jar}; do
+            [[ -s "$file" && -f "$file" && ! -L "$file" ]]
+            printf '%s\n' "$MAVEN_GPG_PASSPHRASE" |
+              gpg --batch --no-tty --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign "$file"
+            gpg --batch --verify "$file.asc" "$file"
+            for alg in md5 sha1 sha256 sha512; do
+              "${alg}sum" "$file" | cut -d' ' -f1 > "$file.$alg"
+            done
+          done
+          unset MAVEN_GPG_PASSPHRASE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: signed
+        with:
+          name: signed-maven-${{ github.run_attempt }}
+          path: repository/
+          if-no-files-found: error
+          retention-days: 7
+
+  distribute:
+    needs: sign
+    permissions:
+      contents: write
+    concurrency:
+      group: java-maven-branch
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/distribute.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact }}
+          merge-multiple: true
+          path: signed
+      - name: Append the verified version and attach GitHub Release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: python3 -I scripts/distribute.py "$GITHUB_REF_NAME"
+
+  verify:
+    needs: distribute
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Resolve the exact version anonymously and compile a clean consumer
+        run: scripts/verify-consumer.sh "$GITHUB_REF_NAME"
