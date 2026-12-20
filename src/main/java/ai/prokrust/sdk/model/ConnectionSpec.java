@@ -2,7 +2,7 @@
 package ai.prokrust.sdk.model;
 
 public sealed interface ConnectionSpec permits
-        BigQueryConnectionSpec, GCSConnectionSpec, IcebergConnectionSpec, PaimonConnectionSpec, S3ConnectionSpec, SyntheticConnectionSpec {
+        AdlsConnectionSpec, BigQueryConnectionSpec, DatabricksConnectionSpec, GCSConnectionSpec, GitHubConnectionSpec, IcebergConnectionSpec, PaimonConnectionSpec, PostgresConnectionSpec, RedshiftConnectionSpec, S3ConnectionSpec, SnowflakeConnectionSpec, SyntheticConnectionSpec {
     String connectionKind();
     String apiVersion();
 }

@@ -5,11 +5,14 @@ import static org.junit.jupiter.api.Assertions.*;
 import ai.prokrust.api.v1alpha1.ConnectionType;
 import ai.prokrust.api.v1alpha1.Resource;
 import ai.prokrust.sdk.model.*;
+import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -20,8 +23,8 @@ import org.junit.jupiter.api.Test;
 class ModelTest extends LocalServer {
     @Test void creationAndReplacementHaveNoRawAuthoringEntrypoints() {
         assertEquals(15, ControlSpec.class.getPermittedSubclasses().length);
-        assertEquals(6, ConnectionSpec.class.getPermittedSubclasses().length);
-        assertEquals(6, SelectorConfig.class.getPermittedSubclasses().length);
+        assertEquals(12, ConnectionSpec.class.getPermittedSubclasses().length);
+        assertEquals(12, SelectorConfig.class.getPermittedSubclasses().length);
         for (var method : ProkrustClient.class.getDeclaredMethods()) {
             if (!Modifier.isPublic(method.getModifiers())) continue;
             var signature = method.toGenericString();
@@ -107,6 +110,14 @@ class ModelTest extends LocalServer {
     }
 
     private void provider(ConnectionSpec connection, SelectorConfig config, String field, String value) throws Exception {
+        var gson = new Gson();
+        var selector = gson.toJsonTree(config).getAsJsonObject();
+        assertEquals(value, selector.get(field).getAsString());
+        provider(connection, config, gson.toJsonTree(connection).getAsJsonObject(), selector);
+    }
+
+    private void provider(ConnectionSpec connection, SelectorConfig config, JsonObject expectedSpec,
+            JsonObject expectedSelector) throws Exception {
         var type = ConnectionType.newBuilder().setApiVersion(connection.apiVersion())
                 .setKind(connection.connectionKind()).build();
         var selected = new ConnectorSelector("v1", config);
@@ -114,6 +125,7 @@ class ModelTest extends LocalServer {
         var result = client.createSourceConnection(type, "demo", connection);
         var create = requests.get(requests.size() - 1).body();
         var spec = decoded(create, "specJson");
+        assertEquals(expectedSpec, spec);
         assertFalse(spec.has("apiVersion") || spec.has("connectionKind"));
         Resource stored = projected(spec.toString());
         assertEquals(connection, connection.getClass().getMethod("from", Resource.class).invoke(null, stored));
@@ -122,7 +134,7 @@ class ModelTest extends LocalServer {
         var inspect = requests.get(requests.size() - 1).body().getAsJsonObject("selector");
         assertEquals("v1", inspect.get("schemaVersion").getAsString());
         var wire = decoded(inspect, "configJson");
-        assertEquals(value, wire.get(field).getAsString());
+        assertEquals(expectedSelector, wire);
         assertFalse(wire.has("schemaVersion") || wire.has("connectionKind"));
         var current = TableSpec.from(example(TableSpec.class));
         var ref = new TableSpec.Source.ConnectionRef(type.getApiVersion(), type.getKind(), result.getName());
@@ -136,6 +148,85 @@ class ModelTest extends LocalServer {
         assertThrows(IllegalArgumentException.class, () -> client.createSourceConnection(wrong, "demo", connection));
         assertThrows(IllegalArgumentException.class, () -> client.inspectConnectorSource(wrong, result, selected));
         assertThrows(IllegalArgumentException.class, () -> new TableSpec.Source(ref.toBuilder().kind("Unknown").build(), selected));
+    }
+
+    private static JsonObject connectors() throws IOException {
+        return JsonParser.parseString(Files.readString(Path.of("src/test/resources/connectors.json"))).getAsJsonObject();
+    }
+
+    @Test void connectorFixturesDispatchByKindAndRoundTripWithTables() throws Exception {
+        var fixtures = connectors();
+        assertEquals(24, fixtures.size());
+        var gson = new Gson();
+        for (var model : ConnectionSpec.class.getPermittedSubclasses()) {
+            var spec = fixtures.getAsJsonObject(model.getSimpleName());
+            var connection = gson.fromJson(spec, model.asSubclass(ConnectionSpec.class));
+            assertEquals(model.getSimpleName(), connection.connectionKind() + "Spec");
+            var selectorType = SelectorConfig.forConnection(connection.connectionKind());
+            var selector = fixtures.getAsJsonObject(selectorType.getSimpleName());
+            var config = gson.fromJson(selector, selectorType);
+            assertThrows(IllegalArgumentException.class, () -> new ConnectorSelector("v2", config));
+            provider(connection, config, spec, selector);
+        }
+        assertEquals(36, requests.size());
+    }
+
+    @Test void validateStandaloneAuthenticationBeforeTransport() throws Exception {
+        var fixtures = connectors();
+        var github = GitHubConnectionSpec.from(projected(fixtures.get("GitHubConnectionSpec").toString()));
+        assertNull(github.host());
+        github.toBuilder().host("github.com").build();
+        assertThrows(IllegalArgumentException.class, () -> github.toBuilder().host("git.example.org").build());
+        github.toBuilder().host("git.example.org")
+                .credentialsSecretRef(new GitHubConnectionSpec.CredentialsSecretRef("reader")).build();
+        assertThrows(IllegalArgumentException.class, () -> github.toBuilder().commit("main").build());
+        assertThrows(IllegalArgumentException.class, () -> github.files().get(0).toBuilder().bytes(0).build());
+
+        var adls = AdlsConnectionSpec.from(projected(fixtures.get("AdlsConnectionSpec").toString()));
+        assertThrows(IllegalArgumentException.class, () -> adls.toBuilder().credentialsSecretRef(null).build());
+        var federation = adls.toBuilder().authMode(AdlsConnectionSpec.AuthMode.FEDERATION);
+        assertThrows(IllegalArgumentException.class, federation::build);
+        federation.credentialsSecretRef(null).build();
+
+        var db = DatabricksConnectionSpec.from(projected(fixtures.get("DatabricksConnectionSpec").toString()));
+        assertThrows(IllegalArgumentException.class, () -> db.toBuilder().credentialsSecretRef(null).build());
+        var machine = db.toBuilder().authMode(DatabricksConnectionSpec.AuthMode.OAUTH_M2_M);
+        assertThrows(IllegalArgumentException.class, machine::build);
+        machine.principal("11111111-2222-3333-4444-555555555555").build();
+        machine.authMode(DatabricksConnectionSpec.AuthMode.FEDERATION);
+        assertThrows(IllegalArgumentException.class, machine::build);
+        machine.credentialsSecretRef(null).build();
+
+        var snow = SnowflakeConnectionSpec.from(projected(fixtures.get("SnowflakeConnectionSpec").toString()));
+        var token = snow.toBuilder().authMode(SnowflakeConnectionSpec.AuthMode.TOKEN);
+        assertThrows(IllegalArgumentException.class, token::build);
+        token.credentialsSecretRef(new SnowflakeConnectionSpec.CredentialsSecretRef("reader")).build();
+        assertThrows(IllegalArgumentException.class, () -> token.authMode(SnowflakeConnectionSpec.AuthMode.FEDERATION).build());
+
+        var pg = PostgresConnectionSpec.from(projected(fixtures.get("PostgresConnectionSpec").toString()));
+        assertThrows(IllegalArgumentException.class, () -> pg.toBuilder().credentialsSecretRef(null).build());
+        pg.toBuilder().authMode(PostgresConnectionSpec.AuthMode.PASSWORD).build();
+        var redshift = RedshiftConnectionSpec.from(projected(fixtures.get("RedshiftConnectionSpec").toString()));
+        assertThrows(IllegalArgumentException.class, () -> redshift.toBuilder().secretArn(null).build());
+        var iam = redshift.toBuilder().authMode(RedshiftConnectionSpec.AuthMode.IAM);
+        assertThrows(IllegalArgumentException.class, iam::build);
+        iam.secretArn(null).build();
+        assertEquals(0, rotations.get());
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test void rejectMalformedStandaloneSelectors() {
+        assertThrows(IllegalArgumentException.class, () -> new GitHubSelector("../private.csv"));
+        assertThrows(IllegalArgumentException.class, () -> new AdlsSelector("/root.csv"));
+        assertThrows(IllegalArgumentException.class, () -> new DatabricksSelector(DatabricksSelector.Kind.TABLE, "retail", null));
+        assertThrows(IllegalArgumentException.class, () -> new PostgresSelector(PostgresSelector.Kind.SCHEMA, "retail", "invoices"));
+        assertThrows(IllegalArgumentException.class, () -> new SnowflakeSelector(SnowflakeSelector.Kind.TABLE, "RETAIL", "A.B"));
+        assertThrows(IllegalArgumentException.class, () -> new RedshiftSelector(RedshiftSelector.Kind.TABLE, "retail", "UPPER"));
+        var github = new ConnectorSelector("v1", new GitHubSelector("invoices.csv"));
+        assertThrows(IllegalArgumentException.class, () -> github.requireType("sources.prokrust.ai/v1beta1", "PostgresConnection"));
+        assertThrows(IllegalArgumentException.class, () -> github.requireType("azure.sources.prokrust.ai/v1beta1", "GitHubConnection"));
+        assertEquals(0, rotations.get());
+        assertTrue(requests.isEmpty());
     }
 
     @Test void allProviderConfigsBindToExactApiVersionKindAndSelectorVersion() throws Exception {

@@ -13,7 +13,7 @@ use the matching model builder for each create, preview, update or retry.
 Use JDK 17 or newer. Choose an exact version from
 [GitHub Releases](https://github.com/prokrust-ai/prokrust-java/releases).
 The public `maven` branch serves the SDK without credentials. Use Maven Central
-for its dependencies. These installation snippets use stable version `0.3.0`.
+for its dependencies. These installation snippets use stable version `0.4.0`.
 
 ### Maven
 
@@ -31,7 +31,7 @@ Add these sections to your `pom.xml`.
   <dependency>
     <groupId>ai.prokrust</groupId>
     <artifactId>prokrust-sdk</artifactId>
-    <version>0.3.0</version>
+    <version>0.4.0</version>
   </dependency>
 </dependencies>
 ```
@@ -46,7 +46,7 @@ repositories {
     }
 }
 dependencies {
-    implementation("ai.prokrust:prokrust-sdk:0.3.0")
+    implementation("ai.prokrust:prokrust-sdk:0.4.0")
 }
 ```
 
@@ -57,7 +57,7 @@ release's `signing-key.asc` after confirming fingerprint
 `1232D004354531CB3BCFC5AF44FBC12EECE79018`.
 
 To run the examples for this release, check out
-[v0.3.0](https://github.com/prokrust-ai/prokrust-java/tree/v0.3.0)
+[v0.4.0](https://github.com/prokrust-ai/prokrust-java/tree/v0.4.0)
 and [build them](#development) once from the repository root.
 The local build uses the development POM's `0.1.0` filename.
 The release workflow sets the published version from the tag.
@@ -101,7 +101,7 @@ header logging to protect bearer tokens.
 ## Build and edit a typed spec
 
 The [model package](src/main/java/ai/prokrust/sdk/model) contains Java 17
-records for all 15 resource specs, six connection specs and six selectors.
+records for all 15 resource specs, 12 connection specs and 12 selectors.
 Use nested types for references and enums. This example builds a query
 without sending it.
 
@@ -136,6 +136,53 @@ Use the matching spec type on each create, preview and update. The client
 no longer accepts `parseSpec`, protobuf `Struct` or raw JSON inputs.
 The response stays a protobuf `Resource` with status and identity.
 Use `ModelSpec.from(client.getModel(name))` for a trained model.
+
+## Read a public GitHub file
+
+Enable the GitHub provider in your workspace. This example registers the
+[UCI Retail customers file](https://github.com/prokrust-ai/datasets/tree/e78434217f72860a6c3c2ba698de0693d5b42c9a/uci-retail/v1)
+and builds a selector for it. Use a client with permission to create
+connections. Choose an unused connection name.
+
+```java
+import ai.prokrust.api.v1alpha1.ConnectionType;
+import ai.prokrust.sdk.model.*;
+import java.util.List;
+
+var customers = GitHubConnectionSpec.File.builder()
+        .path("uci-retail/v1/customers.parquet")
+        .bytes(68691)
+        .sha256("67b73d2605c5737b04d4c9a78683004bfecd404265f89ac00ad5f82392a45201")
+        .build();
+var spec = GitHubConnectionSpec.builder()
+        .repository("prokrust-ai/datasets")
+        .commit("e78434217f72860a6c3c2ba698de0693d5b42c9a")
+        .files(List.of(customers)).build();
+var type = ConnectionType.newBuilder()
+        .setApiVersion(spec.apiVersion()).setKind(spec.connectionKind()).build();
+var connection = client.createSourceConnection(type, "retail-customers", spec);
+var file = new GitHubSelector(customers.path());
+var selector = new ConnectorSelector(file.schemaVersion(), file);
+```
+
+The connector verifies the file size and SHA-256 at the pinned commit.
+After the connection is ready, call
+`client.inspectConnectorSource(type, connection, selector)`. For a table,
+use the same selector with a `TableSpec.Source.ConnectionRef` containing
+the API version, kind and connection name.
+
+For private repositories, set `credentialsSecretRef` to a workspace Secret
+reference for a personal access token or GitHub App. For GitHub Enterprise
+Server, also set `host` to the server hostname. Keep credentials out of the spec.
+
+| Provider | Connection and selector | Authentication |
+| --- | --- | --- |
+| GitHub | `GitHubConnectionSpec`, `GitHubSelector` | Public, personal access token or GitHub App |
+| Databricks | `DatabricksConnectionSpec`, `DatabricksSelector` | Federation, token or machine-to-machine OAuth |
+| Snowflake | `SnowflakeConnectionSpec`, `SnowflakeSelector` | Federation or token |
+| PostgreSQL | `PostgresConnectionSpec`, `PostgresSelector` | Password or client certificate |
+| Azure Data Lake Storage | `AdlsConnectionSpec`, `AdlsSelector` | Federation or client secret |
+| Amazon Redshift | `RedshiftConnectionSpec`, `RedshiftSelector` | IAM or Secrets Manager |
 
 ## Prepare Synthetic inputs from scratch
 
@@ -388,9 +435,9 @@ scope and reads the administrator view. Keep its DNS challenge private.
   advertised type, selector version and capabilities. Pass the corresponding
   `ConnectionSpec` to `createSourceConnection`. Wrap a provider selector
   in `ConnectorSelector` for table sources, browsing or inspection. The
-  six supported families are Synthetic, S3, GCS, BigQuery, Iceberg and
-  Paimon. For example, use `SyntheticConnectionSpec` and
-  `new ConnectorSelector(version, new SyntheticSelector(SyntheticSelector.Dataset.EVENTS))`.
+  supported providers are GitHub, Databricks, Snowflake, PostgreSQL, Azure
+  Data Lake Storage, Amazon Redshift, S3, GCS, BigQuery, Iceberg, Paimon and
+  Synthetic. See [Read a public GitHub file](#read-a-public-github-file).
   The SDK checks the provider API group, version, kind and selector version
   before encoding the request. Pass the type and current connection resource to
   `probeSourceConnection`, `browseConnectorSources` and `inspectConnectorSource`.
@@ -463,7 +510,9 @@ the [control protocol](https://github.com/prokrust-ai/control-proto) pin,
 run `./scripts/generate.sh` and review the generated diff.
 
 The Java models use [pinned schemas](scripts/models.json) from
-`prokrust-crds` 0.43.0 and six connector releases. Regenerate them offline
+`prokrust-crds` 0.43.0 and 12 connector releases. The standalone schemas
+come from GitHub 1.1.1 and Databricks, Snowflake, PostgreSQL, Azure Data
+Lake Storage and Amazon Redshift 1.0.0. Regenerate them offline
 with `python3 scripts/generate_models.py` or check for drift with
 `python3 scripts/generate_models.py --check`. To refresh the schema input,
 use `python3 scripts/extract_models.py` with Python 3.10+, PyYAML 6 and Helm.
@@ -480,8 +529,8 @@ main commit. After the first tag, promotions follow the
 [Shared workflow v1.2.0](https://github.com/prokrust-ai/github-workflows/tree/v1.2.0)
 verifies the protected tag and creates a GitHub Release. An unprivileged job
 copies the tag version into the POM in the runner checkout. For example,
-`v0.1.0-rc.1` produces `ai.prokrust:prokrust-sdk:0.1.0-rc.1` and `v0.3.0`
-produces `ai.prokrust:prokrust-sdk:0.3.0`. It tests the client, compiles a
+`v0.1.0-rc.1` produces `ai.prokrust:prokrust-sdk:0.1.0-rc.1` and `v0.4.0`
+produces `ai.prokrust:prokrust-sdk:0.4.0`. It tests the client, compiles a
 consumer against the binary and checks the packaged POM, sources and Javadoc.
 
 ## Signed distribution
@@ -495,7 +544,7 @@ key to the GitHub Release. The final job resolves the exact dependency with
 an empty Maven cache and compiles the example without credentials.
 
 To check an existing release with Maven 3.9+, run
-`scripts/verify-consumer.sh v0.3.0`. On GitHub, run **Verify published Java SDK**
+`scripts/verify-consumer.sh v0.4.0`. On GitHub, run **Verify published Java SDK**
 from `main` with the same tag. This read-only check compiles a consumer,
 compares the resolved POM and JAR with anonymous downloads and verifies their
 SHA-256 checksums. It neither submits work nor republishes the release.
