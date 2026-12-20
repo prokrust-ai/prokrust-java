@@ -4,12 +4,16 @@ Use this blocking Java 17 client to prepare data, train a model and preview
 batch predictions. It calls the installation's Connect API over HTTPS with a
 Kubernetes ServiceAccount (KSA) token.
 
+**Breaking change on main.** Typed Java models now replace raw spec and
+selector inputs. The published [v0.2.0](https://github.com/prokrust-ai/prokrust-java/tree/v0.2.0)
+predates these signatures. Build this checkout to use the typed examples.
+
 ## Install
 
 Use JDK 17 or newer. Choose an exact version from
 [GitHub Releases](https://github.com/prokrust-ai/prokrust-java/releases).
 The public `maven` branch serves the SDK without credentials. Use Maven Central
-for its dependencies. The examples use stable version `0.2.0`.
+for its dependencies. These installation snippets use stable version `0.2.0`.
 
 ### Maven
 
@@ -52,9 +56,8 @@ Javadoc, checksums and detached signatures. Verify those signatures with the
 release's `signing-key.asc` after confirming fingerprint
 `1232D004354531CB3BCFC5AF44FBC12EECE79018`.
 
-Version `0.2.0` includes all the methods below. To run the repository's
-example commands, check out [v0.2.0](https://github.com/prokrust-ai/prokrust-java/tree/v0.2.0)
-and [build the examples](#development) once from the repository root.
+To run this checkout's examples, [build them](#development) once from
+the repository root.
 The local build uses the development POM's `0.1.0` filename.
 The release workflow sets the published version from the tag.
 
@@ -94,6 +97,45 @@ the installation's Kubernetes API server. The SDK never follows redirects,
 opens a browser session or falls back to user credentials. Disable HTTP
 header logging to protect bearer tokens.
 
+## Build and edit a typed spec
+
+The [model package](src/main/java/ai/prokrust/sdk/model) contains Java 17
+records for all 15 resource specs, six connection specs and six selectors.
+Use nested types for references and enums. This example builds a query
+without sending it.
+
+```java
+import ai.prokrust.sdk.model.PredictionQuerySpec;
+
+var query = PredictionQuerySpec.builder()
+        .graphRef(new PredictionQuerySpec.GraphRef("event-graph"))
+        .pql("PREDICT events.reading FOR EACH events.event_id")
+        .build();
+```
+
+Read a model with `from(resource)`. Keep the current resource for its
+UID and version if you later submit the replacement.
+
+```java
+var current = client.getPredictionQuery("predict-reading");
+var replacement = PredictionQuerySpec.from(current).toBuilder()
+        .pql("PREDICT events.temperature FOR EACH events.event_id")
+        .build();
+```
+
+Constructors and `build()` reject missing required values, out-of-range
+numbers, invalid provider combinations and common cross-field mistakes.
+Optional fields default to omission. Explicit zero, false and empty
+collections stay present. Lists and maps are copied. Spec reads throw
+`IOException` if the selected type cannot represent every returned field.
+This prevents an update from silently removing unknown settings. The server
+still enforces admission rules, permissions and workspace constraints.
+
+Use the matching spec type on each create, preview and update. The client
+no longer accepts `parseSpec`, protobuf `Struct` or raw JSON inputs.
+The response stays a protobuf `Resource` with status and identity.
+Use `ModelSpec.from(client.getModel(name))` for a trained model.
+
 ## Prepare Synthetic inputs from scratch
 
 Use a disposable, enrolled workspace with the Synthetic provider enabled.
@@ -108,8 +150,8 @@ java -cp "$CP" PrepareInputs
 ```
 
 The example discovers the installed `SyntheticConnection` type and default
-selector version. It uses [the Synthetic tutorial specs](examples/synthetic.json)
-to create `fixture`, tables `events` and `reference`, graph `event-graph` and query
+selector version. It builds typed specs for `fixture`, tables `events` and
+`reference`, graph `event-graph` and query
 `predict-reading`. It previews and submits snapshot preparation `event-data`.
 The preview is advisory and has no UID. Submission returns immediately.
 Keep the printed names and UIDs. If a call fails, check existing resources
@@ -214,7 +256,8 @@ var current = Resource.newBuilder().setNamespace(namespace).setName(name)
 - **Replace a spec** with `updateTable`, `updateGraph`, `updatePredictionQuery`,
   `updateProkrustPolicy`, `updateBallistaCluster` or `updateInferenceEndpoint`.
   Start with the latest full spec. Omitted fields may be removed or reset
-  by admission. Pass the complete replacement as a protobuf `Struct`.
+  by admission. Pass the complete typed replacement, for example
+  `client.updatePredictionQuery(current, replacement)`.
 - **Set a title** with `client.setResourceTitle("Table", current, "Events")`.
   A single line can contain up to 120 characters after trimming. Passing
   `""` explicitly clears the title. A missing title is invalid.
@@ -227,6 +270,9 @@ var current = Resource.newBuilder().setNamespace(namespace).setName(name)
   8–64 lowercase letters, digits or hyphens. Persist the ID and any resource
   or placement overrides. An identical replay recovers the original build.
   The client checks the returned build’s request ID and snapshot reference.
+  Use `RetryResources.builder().limits(Map.of("memory", "2Gi")).build()`
+  for a limits-only override. Use `ResourceRequirements` with requests
+  when specifying resources in a workload spec.
 - **Retry a preparation** with `retrySnapshotPreparation`. Pass a stable
   8–64 byte command ID, `status.observedCommandSequence + 1`, and 1–65 exact
   `BuildAttemptReference` values from the failed steps’ `lastBuildRef`.
@@ -338,15 +384,19 @@ scope and reads the administrator view. Keep its DNS challenge private.
 ## Client behavior
 
 - **Connections.** Use `listConnectorProviders` to choose an enabled provider,
-  advertised type, selector version and capabilities. Supply UTF-8 JSON
-  objects as protobuf `ByteString` to `createSourceConnection` and
-  `SourceSelector.configJson`. ProtoJSON handles base64. The provider validates
-  its schema. Pass the type and current connection resource to
+  advertised type, selector version and capabilities. Pass the corresponding
+  `ConnectionSpec` to `createSourceConnection`. Wrap a provider selector
+  in `ConnectorSelector` for table sources, browsing or inspection. The
+  six supported families are Synthetic, S3, GCS, BigQuery, Iceberg and
+  Paimon. For example, use `SyntheticConnectionSpec` and
+  `new ConnectorSelector(version, new SyntheticSelector(SyntheticSelector.Dataset.EVENTS))`.
+  The SDK checks the provider API group, version, kind and selector version
+  before encoding the request. Pass the type and current connection resource to
   `probeSourceConnection`, `browseConnectorSources` and `inspectConnectorSource`.
   Read the connector ProtoJSON bytes from `getResponseJson()`.
 - **Pagination.** For `listSourceConnections`, use 0 or 1–12 and start with
   an empty string. Pass back `getContinueToken()` until empty. Browse starts
-  with a null parent, page size 0 or 1–1000 and `ByteString.EMPTY`. Decode
+  with a null parent, page size 0 or 1–1000 and `new byte[0]`. Decode
   the connector page’s base64 `nextPageToken` to bytes for the next call.
   Resource lists for tables, graphs, prediction queries, snapshot preparations,
   table and graph snapshots, snapshot builds, training studies, models, runs
@@ -364,9 +414,8 @@ scope and reads the administrator view. Keep its DNS challenge private.
   as `createTableSnapshot(name, spec)`, `createGraphSnapshot`,
   `createSnapshotBuild`, `createTrainingStudy` and `createInferenceEndpoint`
   take a complete spec. Endpoint management does not send online predictions.
-- **Runs.** Pass the CRD's `spec` object to `createTrainingRun` or
-  `createPredictionRun` as a protobuf `Struct`. `ProkrustClient.parseSpec`
-  reads a JSON object. Keep seed strings quoted. Struct numbers must be
+- **Runs.** Use `TrainingRunSpec` and `PredictionRunSpec` as shown in
+  [Workflow.java](examples/Workflow.java). Keep seeds as strings. Spec numbers must be
   finite and within ±9,007,199,254,740,991. After an ambiguous create result,
   use `getTrainingRun` or `getPredictionRun` and confirm ownership before
   resubmitting. The SDK does not retry writes.
@@ -390,7 +439,7 @@ scope and reads the administrator view. Keep its DNS challenge private.
   and `httpStatus()`. Check the token and its audience on `unauthenticated`
   and the KSA's workspace permissions on `permission_denied`.
 
-Version `0.2.0` supports 121 control RPCs, comprising 107 unary calls and
+The client supports 121 control RPCs, comprising 107 unary calls and
 14 server streams. It includes generated protobuf messages
 from [control-proto v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0)
 under `ai.prokrust.api.v1alpha1`. For connectors use provider discovery.
@@ -403,13 +452,21 @@ connection methods, `InspectSource` and `PreviewTable`.
 sources and Javadoc JARs. A JDK with `keytool` is required. Tests create a
 temporary local certificate and use synthetic credentials.
 
-`./scripts/check.sh` also verifies regeneration and compiles all examples
-against the packaged JAR and its runtime dependencies. It needs Python 3.9+, `jq` and
+`./scripts/check.sh` also verifies regeneration, compiles all examples
+against the packaged JAR and exercises their typed specs offline.
+It needs Python 3.9+, `jq` and
 public access to the [pinned schema](sdk.lock.json). Linux x86-64 uses
 checksum-verified tools staged under `target` with `curl` and `sha256sum`.
 On other platforms install Buf 1.76.0 and protoc 37.0 first. After updating
 the [control protocol](https://github.com/prokrust-ai/control-proto) pin,
 run `./scripts/generate.sh` and review the generated diff.
+
+The Java models use [pinned schemas](scripts/models.json) from
+`prokrust-crds` 0.43.0 and six connector releases. Regenerate them offline
+with `python3 scripts/generate_models.py` or check for drift with
+`python3 scripts/generate_models.py --check`. To refresh the schema input,
+use `python3 scripts/extract_models.py` with Python 3.10+, PyYAML 6 and Helm.
+The extractor checks the chart and provider SHA-256 digests.
 
 ## Release channels
 
@@ -438,7 +495,7 @@ an empty Maven cache and compiles the example without credentials.
 
 To check an existing release with Maven 3.9+, run
 `scripts/verify-consumer.sh v0.2.0`. On GitHub, run **Verify published Java SDK**
-from `main` with the same tag. This read-only check compiles the current example,
+from `main` with the same tag. This read-only check compiles a consumer,
 compares the resolved POM and JAR with anonymous downloads and verifies their
 SHA-256 checksums. It neither submits work nor republishes the release.
 

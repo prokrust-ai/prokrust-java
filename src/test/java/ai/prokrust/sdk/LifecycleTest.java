@@ -3,10 +3,9 @@ package ai.prokrust.sdk;
 import static org.junit.jupiter.api.Assertions.*;
 
 import ai.prokrust.api.v1alpha1.*;
+import ai.prokrust.sdk.model.*;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.google.protobuf.Struct;
-import com.google.protobuf.Value;
 import java.io.IOException;
 import java.net.http.HttpTimeoutException;
 import java.time.Duration;
@@ -63,14 +62,24 @@ class LifecycleTest extends LocalServer {
 
     @Test
     void fullSpecReplacementsAndTitlePresence() throws Exception {
-        String json = "{\"nested\":{\"enabled\":false,\"items\":[1,null,3]},\"zero\":0}";
-        var spec = ProkrustClient.parseSpec(json);
-        mutation("CatalogService/UpdateTable", CURRENT, () -> client.updateTable(CURRENT, spec), json);
-        mutation("CatalogService/UpdateGraph", CURRENT, () -> client.updateGraph(CURRENT, spec), json);
-        mutation("CatalogService/UpdatePredictionQuery", CURRENT, () -> client.updatePredictionQuery(CURRENT, spec), json);
-        mutation("CatalogService/UpdateBallistaCluster", DEFAULT, () -> client.updateBallistaCluster(DEFAULT, spec), json);
-        mutation("CatalogService/UpdateProkrustPolicy", DEFAULT, () -> client.updateProkrustPolicy(DEFAULT, spec), json);
-        mutation("PredictionService/UpdateInferenceEndpoint", CURRENT, () -> client.updateInferenceEndpoint(CURRENT, spec), json);
+        mutation("CatalogService/UpdateTable", CURRENT,
+                () -> client.updateTable(CURRENT, TableSpec.from(example(TableSpec.class))),
+                specimen("TableSpec").toString());
+        mutation("CatalogService/UpdateGraph", CURRENT,
+                () -> client.updateGraph(CURRENT, GraphSpec.from(example(GraphSpec.class))),
+                specimen("GraphSpec").toString());
+        mutation("CatalogService/UpdatePredictionQuery", CURRENT,
+                () -> client.updatePredictionQuery(CURRENT, PredictionQuerySpec.from(example(PredictionQuerySpec.class))),
+                specimen("PredictionQuerySpec").toString());
+        mutation("CatalogService/UpdateBallistaCluster", DEFAULT,
+                () -> client.updateBallistaCluster(DEFAULT, BallistaClusterSpec.from(example(BallistaClusterSpec.class))),
+                specimen("BallistaClusterSpec").toString());
+        mutation("CatalogService/UpdateProkrustPolicy", DEFAULT,
+                () -> client.updateProkrustPolicy(DEFAULT, ProkrustPolicySpec.from(example(ProkrustPolicySpec.class))),
+                specimen("ProkrustPolicySpec").toString());
+        mutation("PredictionService/UpdateInferenceEndpoint", CURRENT,
+                () -> client.updateInferenceEndpoint(CURRENT, InferenceEndpointSpec.from(example(InferenceEndpointSpec.class))),
+                specimen("InferenceEndpointSpec").toString());
         for (String title : List.of("A new title", "")) {
             mutation("CatalogService/SetResourceTitle", CURRENT, () -> client.setResourceTitle("Table", CURRENT, title), null);
             var body = request("CatalogService/SetResourceTitle", CURRENT);
@@ -101,7 +110,7 @@ class LifecycleTest extends LocalServer {
     @Test
     void retryPinsDistinctBuildToOriginalSnapshotAndId() throws Exception {
         var placement = PlacementTemplateReference.newBuilder().setName("cpu").build();
-        var resources = ProkrustClient.parseSpec("{\"requests\":{\"cpu\":\"2\"}}");
+        var resources = RetryResources.builder().requests(Map.of("cpu", "2")).build();
         reply(BUILD);
         var result = client.retrySnapshot("TableSnapshot", RUN, "retry-001", resources, placement);
         assertEquals("build-uid", result.getUid());
@@ -123,7 +132,7 @@ class LifecycleTest extends LocalServer {
 
     @Test
     void preparationCommandsCarryTheExactAttemptAndSequence() throws Exception {
-        var resources = ProkrustClient.parseSpec("{\"requests\":{\"cpu\":\"2\"}}");
+        var resources = RetryResources.builder().limits(Map.of("memory", "2Gi")).build();
         reply(OBSERVED);
         client.retrySnapshotPreparation(CURRENT, "command-1", 3, List.of(FAILED), Map.of("$graph", resources));
         var body = request("CatalogService/RetrySnapshotPreparation", CURRENT);
@@ -131,7 +140,8 @@ class LifecycleTest extends LocalServer {
         assertEquals("3", body.get("sequence").getAsString());
         assertEquals(JsonParser.parseString("[{\"name\":\"build-123\",\"uid\":\"build-uid\",\"ordinal\":2}]"),
                 body.get("failedBuildRefs"));
-        assertTrue(body.getAsJsonObject("resourceOverrides").has("$graph"));
+        assertEquals(JsonParser.parseString("{\"limits\":{\"memory\":\"2Gi\"}}"),
+                body.getAsJsonObject("resourceOverrides").get("$graph"));
         for (long sequence : List.of(0L, 9007199254740992L)) {
             assertThrows(IllegalArgumentException.class, () -> client.retrySnapshotPreparation(
                     CURRENT, "command-1", sequence, List.of(FAILED), Map.of()));
@@ -243,10 +253,8 @@ class LifecycleTest extends LocalServer {
                 CURRENT.toBuilder().setNamespace("other").build())) {
             assertThrows(IllegalArgumentException.class, () -> client.deleteGraph(invalid));
             assertThrows(IllegalArgumentException.class, () -> client.cancelTrainingRun(invalid));
-            assertThrows(IllegalArgumentException.class, () -> client.updateTable(invalid, Struct.getDefaultInstance()));
+            assertThrows(IllegalArgumentException.class, () -> client.updateTable(invalid, TableSpec.from(example(TableSpec.class))));
         }
-        var unsafe = Struct.newBuilder().putFields("unsafe", Value.newBuilder().setNumberValue(1e20).build()).build();
-        assertThrows(IllegalArgumentException.class, () -> client.updateTable(CURRENT, unsafe));
         assertTrue(requests.isEmpty());
         reply(QUERY.replace("review/77", ""));
         assertThrows(IOException.class, () -> client.reviewDeletion("PredictionQuery", CURRENT));
