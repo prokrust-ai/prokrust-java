@@ -9,7 +9,7 @@ Kubernetes ServiceAccount (KSA) token.
 Use JDK 17 or newer. Choose an exact version from
 [GitHub Releases](https://github.com/prokrust-ai/prokrust-java/releases).
 The public `maven` branch serves the SDK without credentials. Use Maven Central
-for its dependencies. The examples select release candidate `0.1.0-rc.2`.
+for its dependencies. The examples use stable version `0.2.0`.
 
 ### Maven
 
@@ -27,7 +27,7 @@ Add these sections to your `pom.xml`.
   <dependency>
     <groupId>ai.prokrust</groupId>
     <artifactId>prokrust-sdk</artifactId>
-    <version>0.1.0-rc.2</version>
+    <version>0.2.0</version>
   </dependency>
 </dependencies>
 ```
@@ -42,7 +42,7 @@ repositories {
     }
 }
 dependencies {
-    implementation("ai.prokrust:prokrust-sdk:0.1.0-rc.2")
+    implementation("ai.prokrust:prokrust-sdk:0.2.0")
 }
 ```
 
@@ -51,6 +51,12 @@ to a local repository directory. The archive contains the POM, binary, sources,
 Javadoc, checksums and detached signatures. Verify those signatures with the
 release's `signing-key.asc` after confirming fingerprint
 `1232D004354531CB3BCFC5AF44FBC12EECE79018`.
+
+Version `0.2.0` includes all the methods below. To run the repository's
+example commands, check out [v0.2.0](https://github.com/prokrust-ai/prokrust-java/tree/v0.2.0)
+and [build the examples](#development) once from the repository root.
+The local build uses the development POM's `0.1.0` filename.
+The release workflow sets the published version from the tag.
 
 ## List tables
 
@@ -89,10 +95,6 @@ opens a browser session or falls back to user credentials. Disable HTTP
 header logging to protect bearer tokens.
 
 ## Prepare Synthetic inputs from scratch
-
-The authoring methods are available on `main`. The published RC2 supports the
-training and scoring workflow with existing inputs. To try authoring, build
-this checkout with [the development checks](#development).
 
 Use a disposable, enrolled workspace with the Synthetic provider enabled.
 Configure the same three environment variables as above. Your KSA needs
@@ -150,7 +152,6 @@ Keep the printed names and UIDs for cleanup.
 
 ## Watch a run and save a verified file
 
-Build `main` with [the development checks](#development) for these methods.
 [WatchPrediction.java](examples/WatchPrediction.java) observes an existing
 prediction run by UID until success and saves its first published file to
 a new local path. Use a KSA with run and artifact read permissions.
@@ -196,8 +197,8 @@ whole stream, including pauses between reads.
 
 ## Update, cancel and retry
 
-These methods are available on `main`. Keep the current `Resource` returned by
-a read or watch. Updates, title changes, cancellations and deletions send its
+Keep the current `Resource` returned by a read or watch.
+Updates, title changes, cancellations and deletions send its
 namespace, name, UID and opaque `resourceVersion`. After an `aborted` conflict,
 read the current object again and reassess the change. The SDK sends a write
 once. If the outcome is uncertain, reconcile by identity before another write.
@@ -270,7 +271,6 @@ any changed inventory again before approving another intent.
 
 ## Inspect training diagnostics
 
-Build `main` with [the development checks](#development) to use these calls.
 [ReadDiagnostics.java](examples/ReadDiagnostics.java) reads one TrainingRun,
 selects its current attempt and counts up to 20 recent events. The example
 needs run and diagnostic read access. It makes no changes.
@@ -390,7 +390,7 @@ scope and reads the administrator view. Keep its DNS challenge private.
   and `httpStatus()`. Check the token and its audience on `unauthenticated`
   and the KSA's workspace permissions on `permission_denied`.
 
-This checkout supports 121 control RPCs, comprising 107 unary calls and
+Version `0.2.0` supports 121 control RPCs, comprising 107 unary calls and
 14 server streams. It includes generated protobuf messages
 from [control-proto v0.6.0](https://github.com/prokrust-ai/control-proto/tree/v0.6.0)
 under `ai.prokrust.api.v1alpha1`. For connectors use provider discovery.
@@ -416,14 +416,14 @@ run `./scripts/generate.sh` and review the generated diff.
 Open a pull request from this repository’s `main` to `pre-release` for a
 candidate or to `release` for a stable version. Choose **Create a merge commit**.
 The shared workflow checks the merge and tags its second parent, the reviewed
-main commit. The first version is `v0.1.0-rc.1` or `v0.1.0`. Subsequent
-promotions follow the [shared version rules](https://github.com/prokrust-ai/github-workflows).
+main commit. After the first tag, promotions follow the
+[shared version rules](https://github.com/prokrust-ai/github-workflows).
 
 [Shared workflow v1.2.0](https://github.com/prokrust-ai/github-workflows/tree/v1.2.0)
 verifies the protected tag and creates a GitHub Release. An unprivileged job
 copies the tag version into the POM in the runner checkout. For example,
-`v0.1.0-rc.1` produces `ai.prokrust:prokrust-sdk:0.1.0-rc.1` and `v0.1.0`
-produces `ai.prokrust:prokrust-sdk:0.1.0`. It tests the client, compiles a
+`v0.1.0-rc.1` produces `ai.prokrust:prokrust-sdk:0.1.0-rc.1` and `v0.2.0`
+produces `ai.prokrust:prokrust-sdk:0.2.0`. It tests the client, compiles a
 consumer against the binary and checks the packaged POM, sources and Javadoc.
 
 ## Signed distribution
@@ -437,7 +437,7 @@ key to the GitHub Release. The final job resolves the exact dependency with
 an empty Maven cache and compiles the example without credentials.
 
 To check an existing release with Maven 3.9+, run
-`scripts/verify-consumer.sh v0.1.0-rc.1`. On GitHub, run **Verify published Java SDK**
+`scripts/verify-consumer.sh v0.2.0`. On GitHub, run **Verify published Java SDK**
 from `main` with the same tag. This read-only check compiles the current example,
 compares the resolved POM and JAR with anonymous downloads and verifies their
 SHA-256 checksums. It neither submits work nor republishes the release.
