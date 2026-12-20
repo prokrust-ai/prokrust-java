@@ -4,6 +4,7 @@ import static ai.prokrust.api.v1alpha1.LicenseReportScope.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 import ai.prokrust.api.v1alpha1.*;
+import ai.prokrust.sdk.model.*;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
@@ -41,38 +42,45 @@ class ControlSurfaceTest extends LocalServer {
         assertEquals("analytics", body.get("namespace").getAsString());
         assertEquals(name, body.get("name").getAsString());
         if (method.contains("/Create")) {
-            assertEquals("00042", body.getAsJsonObject("spec").get("value").getAsString());
+            assertEquals(specimen(method.split("/Create")[1] + "Spec"), body.get("spec"));
         } else {
             assertFalse(body.has("spec"));
         }
     }
 
     @Test void setupAndResourceRoutesSendFullSpecsAndExactNames() throws Exception {
-        var spec = ProkrustClient.parseSpec("{\"value\":\"00042\"}");
-        resource("CatalogService/CreateArtifactStore", "default", () -> client.createArtifactStore(spec));
+        resource("CatalogService/CreateArtifactStore", "default",
+                () -> client.createArtifactStore(ArtifactStoreSpec.from(example(ArtifactStoreSpec.class))));
         resource("CatalogService/GetArtifactStore", "default", client::getArtifactStore);
-        resource("CatalogService/CreateBallistaCluster", "default", () -> client.createBallistaCluster(spec));
+        resource("CatalogService/CreateBallistaCluster", "default",
+                () -> client.createBallistaCluster(BallistaClusterSpec.from(example(BallistaClusterSpec.class))));
         resource("CatalogService/GetBallistaCluster", "default", client::getBallistaCluster);
-        resource("CatalogService/CreateProkrustPolicy", "default", () -> client.createProkrustPolicy(spec));
+        resource("CatalogService/CreateProkrustPolicy", "default",
+                () -> client.createProkrustPolicy(ProkrustPolicySpec.from(example(ProkrustPolicySpec.class))));
         resource("CatalogService/GetProkrustPolicy", "default", client::getProkrustPolicy);
-        resource("CatalogService/CreateGraphSnapshot", "demo", () -> client.createGraphSnapshot("demo", spec));
+        resource("CatalogService/CreateGraphSnapshot", "demo",
+                () -> client.createGraphSnapshot("demo", GraphSnapshotSpec.from(example(GraphSnapshotSpec.class))));
         resource("CatalogService/GetGraphSnapshot", "demo", () -> client.getGraphSnapshot("demo"));
-        resource("CatalogService/CreateSnapshotBuild", "demo", () -> client.createSnapshotBuild("demo", spec));
+        resource("CatalogService/CreateSnapshotBuild", "demo",
+                () -> client.createSnapshotBuild("demo", SnapshotBuildSpec.from(example(SnapshotBuildSpec.class))));
         resource("CatalogService/GetSnapshotBuild", "demo", () -> client.getSnapshotBuild("demo"));
-        resource("CatalogService/CreateTableSnapshot", "demo", () -> client.createTableSnapshot("demo", spec));
+        resource("CatalogService/CreateTableSnapshot", "demo",
+                () -> client.createTableSnapshot("demo", TableSnapshotSpec.from(example(TableSnapshotSpec.class))));
         resource("CatalogService/GetTableSnapshot", "demo", () -> client.getTableSnapshot("demo"));
-        resource("TrainingService/CreateTrainingStudy", "demo", () -> client.createTrainingStudy("demo", spec));
+        resource("TrainingService/CreateTrainingStudy", "demo",
+                () -> client.createTrainingStudy("demo", TrainingStudySpec.from(example(TrainingStudySpec.class))));
         resource("TrainingService/GetTrainingStudy", "demo", () -> client.getTrainingStudy("demo"));
         resource("TrainingService/GetModel", "demo", () -> client.getModel("demo"));
-        resource("PredictionService/CreateInferenceEndpoint", "demo", () -> client.createInferenceEndpoint("demo", spec));
+        resource("PredictionService/CreateInferenceEndpoint", "demo",
+                () -> client.createInferenceEndpoint("demo", InferenceEndpointSpec.from(example(InferenceEndpointSpec.class))));
         resource("PredictionService/GetInferenceEndpoint", "demo", () -> client.getInferenceEndpoint("demo"));
         assertEquals(17, requests.size());
     }
 
     @Test void ambiguousWriteIsSentOnceAndMismatchedReadsFail() throws Exception {
-        var spec = ProkrustClient.parseSpec("{}");
         replies.add(new Response(503, "{\"code\":\"unavailable\"}"));
-        assertThrows(RpcException.class, () -> client.createTrainingStudy("demo", spec));
+        var study = TrainingStudySpec.from(example(TrainingStudySpec.class));
+        assertThrows(RpcException.class, () -> client.createTrainingStudy("demo", study));
         assertEquals(1, requests.size());
         reply(SUCCESS);
         assertThrows(IOException.class, client::getArtifactStore);
@@ -162,8 +170,7 @@ class ControlSurfaceTest extends LocalServer {
     }
 
     @Test void modelReportChecksTheProducingRunSeparatelyFromTheModel() throws Exception {
-        var spec = ProkrustClient.parseSpec("{\"trainingRunRef\":{\"uid\":\"producer\"}}");
-        var model = RUN.toBuilder().setSpec(spec).build();
+        var model = projected("{\"trainingRunRef\":{\"uid\":\"producer\"}}");
         reply("{\"trainingRunUid\":\"producer\",\"reportJson\":\"{}\"}");
         assertEquals("{}", client.getModelReport(model).getReportJson());
         assertEquals("uid", request("TrainingService/GetModelReport").get("uid").getAsString());

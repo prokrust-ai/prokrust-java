@@ -4,7 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import ai.prokrust.api.v1alpha1.ConnectionType;
 import ai.prokrust.api.v1alpha1.Resource;
-import ai.prokrust.api.v1alpha1.SourceSelector;
+import ai.prokrust.sdk.model.*;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.protobuf.ByteString;
@@ -59,13 +59,12 @@ class ProkrustClientTest extends LocalServer {
         client.listPredictionRuns(25).next();
         methods.add("PredictionService/ListPredictionRuns");
 
-        String json = """
-                {"seed":"18446744073709551615","settings":{"flags":[true,null,0.25]}}
-                """;
-        var spec = ProkrustClient.parseSpec(json);
+        var json = specimen("TrainingRunSpec");
+        json.addProperty("seed", "18446744073709551615");
+        var spec = TrainingRunSpec.from(example(TrainingRunSpec.class)).toBuilder().seed("18446744073709551615").build();
         reply(run("uid", "Pending", 2));
         var training = client.createTrainingRun("demo", spec);
-        assertEquals(JsonParser.parseString(json), requests.get(9).body().get("spec"));
+        assertEquals(json, requests.get(9).body().get("spec"));
         methods.add("TrainingService/CreateTrainingRun");
         reply(run("uid", "Succeeded", 1));
         reply(SUCCESS);
@@ -76,7 +75,7 @@ class ProkrustClientTest extends LocalServer {
         assertEquals("{\"seed\":18446744073709551615}", client.getTrainingRunReport(training).getReportJson());
         methods.add("TrainingService/GetTrainingRunReport");
         reply(SUCCESS);
-        var prediction = client.createPredictionRun("demo", spec);
+        var prediction = client.createPredictionRun("demo", PredictionRunSpec.from(example(PredictionRunSpec.class)));
         methods.add("PredictionService/CreatePredictionRun");
         reply(SUCCESS);
         prediction = client.waitForPredictionRun(prediction, LIMIT);
@@ -115,15 +114,15 @@ class ProkrustClientTest extends LocalServer {
     }
 
     @Test
-    void connectionsPinCurrentIdentityAndPreserveOpaqueBytes() throws Exception {
+    void connectionsPinCurrentIdentityAndEncodeTypedInputs() throws Exception {
         reply("""
-                {"providers":[{"id":"example.org/data","enabled":true,
-                   "connections":[{"type":{"apiVersion":"custom.example.org/v2","kind":"ExampleConnection"}}],
-                   "selectors":[{"schemaVersion":"v7","defaultForNew":true}]}]}
+                {"providers":[{"id":"prokrust.ai/synthetic","enabled":true,
+                   "connections":[{"type":{"apiVersion":"sources.prokrust.ai/v1beta1","kind":"SyntheticConnection"}}],
+                   "selectors":[{"schemaVersion":"v1","defaultForNew":true}]}]}
                 """);
         var provider = client.listConnectorProviders().getProviders(0);
         var type = provider.getConnections(0).getType();
-        var spec = ByteString.copyFromUtf8("{ \"bucket\":\"café\", \"count\": 12 }");
+        var spec = SyntheticConnectionSpec.builder().seed(42).partitions(2).rowsPerPartition(64).build();
         reply(SUCCESS);
         var connection = client.createSourceConnection(type, "demo", spec);
         reply(SUCCESS);
@@ -133,17 +132,17 @@ class ProkrustClientTest extends LocalServer {
         reply("{\"connections\":[" + SUCCESS + "]}");
         assertEquals(connection, client.listSourceConnections(type, 12, page.getContinueToken()).getConnections(0));
 
-        var selector = SourceSelector.newBuilder().setSchemaVersion(provider.getSelectors(0).getSchemaVersion())
-                .setConfigJson(ByteString.copyFromUtf8("{ \"namespace\": \"a/b\" }")).build();
+        var selector = new ConnectorSelector(provider.getSelectors(0).getSchemaVersion(),
+                new SyntheticSelector(SyntheticSelector.Dataset.EVENTS));
         var token = ByteString.copyFrom(new byte[]{0, (byte) 255, 1});
         var raw = ByteString.copyFromUtf8("{\"metadata\":{\"estimatedRows\":\"18446744073709551615\"}}");
         var response = "{\"responseJson\":\"" + base64(raw) + "\"}";
         reply(response);
         assertEquals(raw, client.probeSourceConnection(type, connection).getResponseJson());
         reply(response);
-        assertEquals(raw, client.browseConnectorSources(type, connection, null, 0, ByteString.EMPTY).getResponseJson());
+        assertEquals(raw, client.browseConnectorSources(type, connection, null, 0, new byte[0]).getResponseJson());
         reply(response);
-        client.browseConnectorSources(type, connection, selector, 1000, token);
+        client.browseConnectorSources(type, connection, selector, 1000, token.toByteArray());
         reply(response);
         assertEquals(raw, client.inspectConnectorSource(type, connection, selector).getResponseJson());
 
@@ -152,9 +151,11 @@ class ProkrustClientTest extends LocalServer {
                 "ProviderCatalogService/ListSourceConnections", "ProviderCatalogService/ListSourceConnections",
                 "ProviderCatalogService/ProbeSourceConnection", "ProviderCatalogService/BrowseConnectorSources",
                 "ProviderCatalogService/BrowseConnectorSources", "ProviderCatalogService/InspectConnectorSource"));
-        var expected = JsonParser.parseString("{\"apiVersion\":\"custom.example.org/v2\",\"kind\":\"ExampleConnection\"}");
+        var expected = JsonParser.parseString("{\"apiVersion\":\"sources.prokrust.ai/v1beta1\",\"kind\":\"SyntheticConnection\"}");
         for (int i = 1; i <= 4; i++) assertEquals(expected, requests.get(i).body().get("type"));
-        assertEquals(base64(spec), requests.get(1).body().get("specJson").getAsString());
+        assertEquals(JsonParser.parseString("{\"partitions\":2,\"seed\":42,\"rowsPerPartition\":64}"),
+                JsonParser.parseString(new String(Base64.getDecoder().decode(
+                        requests.get(1).body().get("specJson").getAsString()), java.nio.charset.StandardCharsets.UTF_8)));
         assertEquals("demo", requests.get(2).body().get("name").getAsString());
         assertEquals(12, requests.get(3).body().get("pageSize").getAsInt());
         assertEquals("k8s+/= ?", requests.get(4).body().get("continueToken").getAsString());
@@ -169,8 +170,8 @@ class ProkrustClientTest extends LocalServer {
         assertEquals(base64(token), requests.get(7).body().get("pageToken").getAsString());
         var sent = requests.get(8).body().getAsJsonObject("selector");
         assertEquals(requests.get(7).body().get("parent"), sent);
-        assertEquals("v7", sent.get("schemaVersion").getAsString());
-        assertEquals(base64(selector.getConfigJson()), sent.get("configJson").getAsString());
+        assertEquals("v1", sent.get("schemaVersion").getAsString());
+        assertEquals(base64(ByteString.copyFromUtf8("{\"dataset\":\"events\"}")), sent.get("configJson").getAsString());
     }
 
     private static String base64(ByteString data) {
@@ -179,13 +180,13 @@ class ProkrustClientTest extends LocalServer {
 
     @Test
     void catalogCreatesUseSpecsAndPreviewHasNoPersistedUid() throws Exception {
-        var specs = JsonParser.parseString(Files.readString(Path.of("examples/synthetic.json"))).getAsJsonObject();
+        var specs = JsonParser.parseString(Files.readString(Path.of("src/test/resources/synthetic.json"))).getAsJsonObject();
         for (int i = 0; i < 4; i++) reply(SUCCESS);
-        client.createTable("demo", ProkrustClient.parseSpec(specs.get("events").toString()));
-        client.createGraph("demo", ProkrustClient.parseSpec(specs.get("event-graph").toString()));
+        client.createTable("demo", TableSpec.from(projected(specs.get("events").toString())));
+        client.createGraph("demo", GraphSpec.from(projected(specs.get("event-graph").toString())));
         client.getGraph("demo");
-        client.createPredictionQuery("demo", ProkrustClient.parseSpec(specs.get("predict-reading").toString()));
-        var spec = ProkrustClient.parseSpec(specs.get("event-data").toString());
+        client.createPredictionQuery("demo", PredictionQuerySpec.from(projected(specs.get("predict-reading").toString())));
+        var spec = SnapshotPreparationSpec.from(projected(specs.get("event-data").toString()));
         reply("{\"namespace\":\"analytics\",\"name\":\"demo\",\"status\":{\"advisory\":true}}");
         var preview = client.previewSnapshotPreparation("demo", spec);
         assertTrue(preview.getUid().isEmpty());
@@ -205,13 +206,12 @@ class ProkrustClientTest extends LocalServer {
     }
 
     @Test
-    void rejectBadJsonIdentityAndBoundsBeforeSending() {
-        var type = ConnectionType.newBuilder().setApiVersion("custom.example.org/v2").setKind("Example").build();
-        var invalid = SourceSelector.newBuilder().setSchemaVersion("v1").setConfigJson(ByteString.copyFromUtf8("[]")).build();
-        for (var data : List.of(ByteString.EMPTY, ByteString.copyFrom(new byte[]{-1}), ByteString.copyFromUtf8("null"),
-                ByteString.copyFromUtf8("[]"), ByteString.copyFromUtf8("{'secret':1}"), ByteString.copyFromUtf8("{}{}"))) {
-            assertThrows(IllegalArgumentException.class, () -> client.createSourceConnection(type, "fixture", data));
-        }
+    void rejectProviderMismatchesIdentityAndBoundsBeforeSending() {
+        var type = ConnectionType.newBuilder().setApiVersion("sources.prokrust.ai/v1beta1").setKind("Example").build();
+        var invalid = new ConnectorSelector("v1", new SyntheticSelector(SyntheticSelector.Dataset.EVENTS));
+        var data = SyntheticConnectionSpec.builder().seed(42).partitions(2).rowsPerPartition(64).build();
+        assertThrows(IllegalArgumentException.class, () -> client.createSourceConnection(type, "fixture", data));
+        assertThrows(IllegalArgumentException.class, () -> new ConnectorSelector("v2", invalid.config()));
         assertThrows(IllegalArgumentException.class, () -> client.getSourceConnection(ConnectionType.getDefaultInstance(), "x"));
         assertThrows(IllegalArgumentException.class, () -> client.listSourceConnections(type, 13, ""));
         assertThrows(IllegalArgumentException.class, () -> client.listSourceConnections(type, 0, "é".repeat(2049)));
@@ -219,16 +219,16 @@ class ProkrustClientTest extends LocalServer {
                 RUN.toBuilder().setNamespace("other").build(), RUN.toBuilder().setDeletionTimestamp("now").build())) {
             assertThrows(IllegalArgumentException.class, () -> client.probeSourceConnection(type, resource));
         }
-        assertThrows(IllegalArgumentException.class, () -> client.browseConnectorSources(type, RUN, null, 1001, ByteString.EMPTY));
-        assertThrows(IllegalArgumentException.class, () -> client.browseConnectorSources(type, RUN, invalid, 1, ByteString.EMPTY));
+        assertThrows(IllegalArgumentException.class, () -> client.browseConnectorSources(type, RUN, null, 1001, new byte[0]));
+        assertThrows(IllegalArgumentException.class, () -> client.browseConnectorSources(type, RUN, invalid, 1, new byte[0]));
         assertThrows(IllegalArgumentException.class, () -> client.inspectConnectorSource(type, RUN, invalid));
         assertTrue(requests.isEmpty());
     }
 
     @Test
     void rejectMismatchedResourcesAndRepeatedTokens() throws Exception {
-        var type = ConnectionType.newBuilder().setApiVersion("custom.example.org/v2").setKind("Example").build();
-        var spec = ProkrustClient.parseSpec("{}");
+        var type = ConnectionType.newBuilder().setApiVersion("sources.prokrust.ai/v1beta1").setKind("Example").build();
+        var spec = SnapshotPreparationSpec.from(example(SnapshotPreparationSpec.class));
         var preview = "{\"namespace\":\"analytics\",\"name\":\"demo\"}";
         reply(preview);
         assertThrows(IOException.class, () -> client.createSnapshotPreparation("demo", spec));
@@ -241,7 +241,7 @@ class ProkrustClientTest extends LocalServer {
         reply("{\"continueToken\":\"same\"}");
         assertThrows(IOException.class, () -> client.listSourceConnections(type, 1, "same"));
         replies.add(new Response(409, "{\"code\":\"already_exists\"}"));
-        assertEquals("already_exists", assertThrows(RpcException.class, () -> client.createGraph("demo", spec)).code());
+        assertEquals("already_exists", assertThrows(RpcException.class, () -> client.createGraph("demo", GraphSpec.from(example(GraphSpec.class)))).code());
         assertEquals(6, requests.size());
     }
 
@@ -288,7 +288,7 @@ class ProkrustClientTest extends LocalServer {
     }
 
     @Test
-    void rejectsStaleIdentityTerminalFailureAndUnsafeSpecs() {
+    void rejectsStaleIdentityAndTerminalFailure() {
         reply(run("other", "Succeeded", 2));
         assertThrows(IOException.class, () -> client.waitForTrainingRun(RUN, LIMIT));
         reply(run("uid", "Failed", 2));
@@ -299,8 +299,6 @@ class ProkrustClientTest extends LocalServer {
         assertThrows(IOException.class, () -> client.getTrainingRunReport(RUN));
         reply("{\"manifestDigest\":\"other\",\"file\":{}}");
         assertThrows(IOException.class, () -> client.previewPredictionRun(RUN, "a", 0, 0, 5));
-        assertThrows(IllegalArgumentException.class,
-                () -> ProkrustClient.parseSpec("{\"a\":[{\"nested\":9007199254740993}]}"));
         assertEquals(5, requests.size());
     }
 
@@ -324,7 +322,7 @@ class ProkrustClientTest extends LocalServer {
     void timeoutAfterAcceptedCreateNeverReplays() throws Exception {
         try (var shortCall = builder().timeout(Duration.ofSeconds(1)).serviceAccountToken(() -> "ksa").build()) {
             reply("stall");
-            var spec = ProkrustClient.parseSpec("{}");
+            var spec = TrainingRunSpec.from(example(TrainingRunSpec.class));
             assertThrows(HttpTimeoutException.class, () -> shortCall.createTrainingRun("demo", spec));
             assertEquals(0, stalled.getCount());
             assertEquals(1, requests.size());

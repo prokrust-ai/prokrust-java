@@ -11,7 +11,11 @@ relative=ai/prokrust/prokrust-sdk/$version
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/src/main/java"
-cp examples/Workflow.java "$work/src/main/java/"
+# Historical releases predate typed authoring. Verify their shared read-only API.
+case "$version" in
+  0.1.0-rc.1|0.1.0-rc.2|0.2.0) consumer=Tables; cp examples/Tables.java "$work/src/main/java/" ;;
+  *) consumer=Workflow; cp examples/*.java "$work/src/main/java/" ;;
+esac
 cp .github/maven-ci.xml "$work/settings.xml"
 cd "$work"
 cat > pom.xml <<XML
@@ -34,7 +38,7 @@ cat > pom.xml <<XML
 XML
 mvn -B -ntp -s settings.xml -Dmaven.repo.local="$work/repo" \
   org.apache.maven.plugins:maven-compiler-plugin:3.14.1:compile -Dmaven.compiler.release=17 -Dproject.build.sourceEncoding=UTF-8
-test -s target/classes/Workflow.class
+test -s "target/classes/$consumer.class"
 cd "repo/$relative"
 for ext in pom jar; do
   file="prokrust-sdk-$version.$ext"
